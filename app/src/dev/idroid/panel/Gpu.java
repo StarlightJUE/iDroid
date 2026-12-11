@@ -226,8 +226,10 @@ final class Gpu {
      * The host's options for a driver: none for the device's own; for Turnip, --driver with
      * `TU_DEBUG=noubwc`; for PanVK, --driver and --driver-name `libvulkan_panfrost.so` with
      * `PANVK_DEBUG=wsi_no_afbc` so presented AHardwareBuffers stay linear and avoid AFBC layout
-     * mismatches with vendor compositors. `gpu-host.args`, after these, can override either
-     * environment variable.
+     * mismatches with vendor compositors, plus `PANVK_TLS_SPARSE=0` so sparse `shader_present`
+     * masks (e.g. MT6895 Mali-G610 MC6 `0x130013`, 6 cores across 21 core IDs) use fully backed
+     * device TLS instead of sparse `KBASE_IOCTL_MEM_ALIAS` regions that trigger `FATAL_CS_BUS_FAULT`
+     * on Valhall `v10` CSF. `gpu-host.args`, after these, can override either environment variable.
      */
     private static List<String> driver(Context c, Driver drv) {
         List<String> o = new ArrayList<>();
@@ -236,7 +238,9 @@ final class Gpu {
         if (drv == Driver.TURNIP) {
             Collections.addAll(o, "--env", "TU_DEBUG=noubwc", "--driver", libs, "--driver-name", TURNIP);
         } else if (drv == Driver.PANVK) {
-            Collections.addAll(o, "--env", "PANVK_DEBUG=wsi_no_afbc", "--driver", libs, "--driver-name", PANVK);
+            Collections.addAll(o, "--env", "PANVK_DEBUG=wsi_no_afbc",
+                    "--env", "PANVK_TLS_SPARSE=0",
+                    "--driver", libs, "--driver-name", PANVK);
         }
         return o;
     }
