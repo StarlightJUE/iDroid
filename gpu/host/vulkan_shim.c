@@ -8,16 +8,21 @@
 //
 // Its soname is libvulkan.so.1, the first name metal2vulkan's runtime opens the loader by, so
 // once gpu-host has loaded it (and the library's compile helpers have it preloaded, LD_PRELOAD)
-// it is the loader the runtime finds. Its one function, vkGetInstanceProcAddr, opens at its first
-// call the system's own loader through libadrenotools, which has that loader take the driver in
-// IDROID_VULKAN_DRIVER_DIR (IDROID_VULKAN_DRIVER_NAME, defaulting to libvulkan_freedreno.so) in
-// place of the vendor's, with its hooks from IDROID_VULKAN_HOOK_DIR (the package's native library
-// directory), and hands every call to it. The system's loader stays the one that presents:
-// Android's swapchain is the loader's, over the driver's VK_ANDROID_native_buffer. Where
-// adrenotools opens nothing, the system's loader with the vendor's driver, as without --driver.
+// it is the loader the runtime finds. Its exported symbol, vkGetInstanceProcAddr, opens at its
+// first call either:
+// - direct ICD mode (default when the driver name contains "panfrost", or when
+//   IDROID_VULKAN_DIRECT=1): dlopen DIR/NAME directly and forward via vk_icdGetInstanceProcAddr
+//   so PanVK's own VK_KHR_android_surface / AHB swapchain (cpu-linear-probe fallback) runs without
+//   Android's /system/lib64/libvulkan.so or HIDL mapper@4.0, filtering VK_FORMAT_B8G8R8A8_UNORM out
+//   when VK_FORMAT_R8G8B8A8_UNORM is present (matching PanVK's RGBA8888 AHB allocations); or
+// - loader-shim mode (Turnip, or IDROID_VULKAN_DIRECT=0): open Android's system loader through
+//   libadrenotools so the system loader presents over the driver's VK_ANDROID_native_buffer.
+// Where custom loading fails, it falls back to the system's libvulkan.so.
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,13 +32,86 @@
 typedef void (*VoidFunction)(void);
 typedef VoidFunction (*GetInstanceProcAddr)(void* instance, const char* name);
 
+typedef struct {
+    uint32_t format;
+    uint32_t color_space;
+} SurfaceFormat;
+
+typedef int32_t (*GetSurfaceFormatsKHR)(void* phys, uint64_t surface, uint32_t* count,
+                                        SurfaceFormat* formats);
+
+enum {
+    kVkSuccess = 0,
+    kVkIncomplete = 5,
+    kVkErrorOutOfHostMemory = -2,
+    kVkErrorUnknown = -13,
+    kVkFormatR8G8B8A8Unorm = 37u,
+    kVkFormatB8G8R8A8Unorm = 44u,
+};
+
 static GetInstanceProcAddr target;
+static GetSurfaceFormatsKHR real_get_surface_formats;
+static bool direct_icd;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+static int32_t shim_get_surface_formats(void* phys, uint64_t surface, uint32_t* count,
+                                        SurfaceFormat* formats) {
+    GetSurfaceFormatsKHR real = __atomic_load_n(&real_get_surface_formats, __ATOMIC_ACQUIRE);
+    if (!real || !count) return kVkErrorUnknown;
+
+    uint32_t total = 0;
+    int32_t r = real(phys, surface, &total, NULL);
+    if (r < 0) return r;
+    if (total == 0) {
+        *count = 0;
+        return r;
+    }
+
+    SurfaceFormat stack_buf[32];
+    SurfaceFormat* buf = stack_buf;
+    if (total > 32) {
+        buf = (SurfaceFormat*)malloc((size_t)total * sizeof(*buf));
+        if (!buf) return kVkErrorOutOfHostMemory;
+    }
+
+    r = real(phys, surface, &total, buf);
+    if (r < 0) {
+        if (buf != stack_buf) free(buf);
+        return r;
+    }
+
+    bool has_rgba8 = false;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (buf[i].format == kVkFormatR8G8B8A8Unorm) {
+            has_rgba8 = true;
+            break;
+        }
+    }
+
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (has_rgba8 && buf[i].format == kVkFormatB8G8R8A8Unorm) continue;
+        buf[kept++] = buf[i];
+    }
+
+    if (!formats) {
+        *count = kept;
+        if (buf != stack_buf) free(buf);
+        return kVkSuccess;
+    }
+
+    uint32_t n = *count < kept ? *count : kept;
+    if (n > 0) memcpy(formats, buf, (size_t)n * sizeof(*buf));
+    *count = n;
+    if (buf != stack_buf) free(buf);
+    return n < kept ? kVkIncomplete : kVkSuccess;
+}
 
 static void open_loader(void) {
     const char* dir = getenv("IDROID_VULKAN_DRIVER_DIR");
     const char* hooks = getenv("IDROID_VULKAN_HOOK_DIR");
     const char* name = getenv("IDROID_VULKAN_DRIVER_NAME");
+    const char* direct_env = getenv("IDROID_VULKAN_DIRECT");
     if (!name || !name[0]) name = "libvulkan_freedreno.so";
     char dir_buf[PATH_MAX];
     const char* driver_dir = dir;
@@ -46,6 +124,34 @@ static void open_loader(void) {
             driver_dir = dir_buf;
         }
     }
+
+    bool want_direct = (direct_env && direct_env[0] == '1') ||
+                       (!(direct_env && direct_env[0] == '0') && strstr(name, "panfrost") != NULL);
+    if (want_direct && driver_dir && driver_dir[0]) {
+        char full_path[PATH_MAX];
+        int written = snprintf(full_path, sizeof(full_path), "%s%s", driver_dir, name);
+        if (written > 0 && (size_t)written < sizeof(full_path)) {
+            void* icd = dlopen(full_path, RTLD_NOW | RTLD_LOCAL);
+            if (icd) {
+                GetInstanceProcAddr gipa =
+                    (GetInstanceProcAddr)dlsym(icd, "vk_icdGetInstanceProcAddr");
+                if (!gipa) gipa = (GetInstanceProcAddr)dlsym(icd, "vkGetInstanceProcAddr");
+                if (gipa) {
+                    target = gipa;
+                    direct_icd = true;
+                    fprintf(stderr, "libidroid_vulkan: direct ICD %s\n", full_path);
+                    return;
+                }
+                fprintf(stderr, "libidroid_vulkan: %s lacks vk_icdGetInstanceProcAddr\n",
+                        full_path);
+            } else {
+                const char* err = dlerror();
+                fprintf(stderr, "libidroid_vulkan: dlopen %s failed: %s\n", full_path,
+                        err ? err : "?");
+            }
+        }
+    }
+
     void* loader = NULL;
     if (driver_dir && driver_dir[0] && hooks && hooks[0])
         loader = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, NULL, hooks,
@@ -63,5 +169,16 @@ static void open_loader(void) {
 __attribute__((visibility("default"))) VoidFunction vkGetInstanceProcAddr(void* instance,
                                                                           const char* name) {
     pthread_once(&once, open_loader);
-    return target ? target(instance, name) : NULL;
+    if (name && strcmp(name, "vkGetInstanceProcAddr") == 0)
+        return (VoidFunction)vkGetInstanceProcAddr;
+    if (!target) return NULL;
+    if (direct_icd && instance && name &&
+        strcmp(name, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0) {
+        GetSurfaceFormatsKHR fn = (GetSurfaceFormatsKHR)target(instance, name);
+        if (fn) {
+            __atomic_store_n(&real_get_surface_formats, fn, __ATOMIC_RELEASE);
+            return (VoidFunction)shim_get_surface_formats;
+        }
+    }
+    return target(instance, name);
 }

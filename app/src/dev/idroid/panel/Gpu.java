@@ -127,7 +127,7 @@ final class Gpu {
                     Log.i(TAG, "the GPU's host is up (" + drv.label
                             + (small ? ", for the apps alone" : "") + ")");
                     remember(c, home, drv);
-                    List<String> o = options(c, home);
+                    List<String> o = options(c, home, drv);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -326,22 +326,23 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home) {
+    private static List<String> options(Context c, File home, Driver drv) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
         File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
-        if (!cameraProvider.isFile())
+        if (!cameraProvider.isFile() || drv == Driver.PANVK)
             Collections.addAll(o, "--gpu-not", "cameracaptured");
         Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest.
+        // iOS draws as often as this screen refreshes at its fastest (capped at 60 Hz on PanVK).
         float fastest = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        if (drv != Driver.PANVK && Math.round(fastest) > 60)
+            Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
         return o;
     }
 

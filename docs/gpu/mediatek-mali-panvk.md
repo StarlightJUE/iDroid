@@ -26,9 +26,10 @@ On MediaTek Dimensity devices whose vendor Mali Vulkan driver is below `metal2vu
 
 ## How `gpu-host` and `Gpu.java` load PanVK
 
-- `gpu/host/gpu-host.cpp` accepts `--driver-name NAME` alongside `--driver DIR`, setting `IDROID_VULKAN_DRIVER_NAME` before `dlopen`ing `libidroid_vulkan.so` (`gpu/host/vulkan_shim.c`), which calls `adrenotools_open_libvulkan(..., ADRENOTOOLS_DRIVER_CUSTOM, ...)` to load `DIR/libvulkan_panfrost.so` inside an isolated linker namespace in place of the vendor `vulkan.*.so` HAL.
+- `gpu/host/gpu-host.cpp` accepts `--driver-name NAME` alongside `--driver DIR`, setting `IDROID_VULKAN_DRIVER_NAME` before `dlopen`ing `libidroid_vulkan.so` (`gpu/host/vulkan_shim.c`).
+- For `panfrost` / PanVK (or when `IDROID_VULKAN_DIRECT=1`), `libidroid_vulkan.so` `dlopen`s `DIR/libvulkan_panfrost.so` directly and forwards via `vk_icdGetInstanceProcAddr` instead of wrapping Android's `/system/lib64/libvulkan.so`. This ensures `VK_KHR_android_surface` and `VK_KHR_swapchain` go through PanVK's own Android WSI (`cpu-linear-probe` fallback on ROMs with HIDL `mapper@4.0` where AIMapper v5 is absent), and filters out `VK_FORMAT_B8G8R8A8_UNORM` when `VK_FORMAT_R8G8B8A8_UNORM` is offered so `reims-vgpu` matches PanVK's RGBA8888 `AHardwareBuffer`s cleanly.
 - `app/src/dev/idroid/panel/Gpu.java` probes `Driver.SYSTEM`, `Driver.PANVK` (`libvulkan_panfrost.so`), and `Driver.TURNIP` (`libvulkan_freedreno.so`), preferring `PANVK` ahead of `TURNIP` when `/dev/mali0` is present without `/dev/kgsl-3d0`, and caching the working driver id (`"system"`, `"turnip"`, or `"panvk"`) in `files/gpu-driver`.
-- When launching PanVK, `Gpu.java` passes `--env PANVK_DEBUG=wsi_no_afbc` (analogous to `TU_DEBUG=noubwc` on Adreno 740) so presented `AHardwareBuffer` swapchain images stay linear and avoid AFBC modifier/alignment mismatches with MediaTek's gralloc/SurfaceFlinger stack. Users can override this in `files/gpu-host.args` (e.g., `--env` followed by `PANVK_DEBUG=`).
+- When launching PanVK, `Gpu.java` passes `--env PANVK_DEBUG=wsi_no_afbc --driver <libs> --driver-name libvulkan_panfrost.so`, passes `--gpu-not cameracaptured` to `ikernel` so `cameracaptured` compute-pipeline compilation bursts cannot starve `backboardd`, and leaves `--refresh` at 60 Hz unless overridden in `files/ikernel.args`. Users can override PanVK flags in `files/gpu-host.args` (e.g., `--env` followed by `PANVK_DEBUG=`).
 
 ## Building
 
