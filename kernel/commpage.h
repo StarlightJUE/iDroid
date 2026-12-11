@@ -7,8 +7,8 @@ namespace idroid::commpage {
 // Maps and fills both commpages. Call after vm::reserve_all().
 void install();
 // mach_timebase_info: ticks * numer / denom = nanoseconds.
-extern uint64_t g_timebase_numer, g_timebase_denom;
-// mach_absolute_time()'s ticks a second, before install() too. What gives the guest a clock of
-// its own must answer with that one's rate here: loader.cpp's set_counter_rate() goes by it.
+inline constexpr uint64_t kTimebaseNumer = 125, kTimebaseDenom = 3;
+inline constexpr uint64_t kFrequency = 24000000;
 uint64_t frequency();
+uint64_t absolute_time();
 }  // namespace idroid::commpage

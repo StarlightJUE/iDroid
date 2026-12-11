@@ -531,20 +531,31 @@ func saveRestoreFiles(dir string) error {
 
 var activePatches = codePatches
 
+// applyCodePatches makes the code patches in b. The patches that are not made already
+// are all checked before any is made: one that does not fit (a cache they were not made
+// for) leaves the cache as it was, and the words of the ones before it as the firmware's
+// for restoreFile - made half way, they would look made already on the next run, and
+// their words could never be kept for ikernel to put back.
 func applyCodePatches(b []byte) (int, error) {
 	maps, err := plainMappings(b)
 	if err != nil {
 		return 0, err
 	}
+	type located struct {
+		p   *codePatch
+		off uint64
+	}
+	var todo []located
 	done := 0
-	for _, p := range activePatches {
+	for i := range activePatches {
+		p := &activePatches[i]
 		for _, m := range maps {
 			if p.addr < m.addr || p.addr >= m.addr+m.size {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
 			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
-				return done, fmt.Errorf("patch at %#x is out of range", p.addr)
+				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
 			same := true
 			for i, w := range p.words {
@@ -553,22 +564,25 @@ func applyCodePatches(b []byte) (int, error) {
 			if !same {
 				for i, w := range p.expect {
 					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
-						return done, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
+						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
 				}
-				replaced.Lock()
-				for i, w := range p.words {
-					if replaced.uuid != "" {
-						replaced.words[p.addr+uint64(i)*4] = le.Uint32(b[off+uint64(i)*4:])
-					}
-					le.PutUint32(b[off+uint64(i)*4:], w)
-				}
-				replaced.Unlock()
+				todo = append(todo, located{p, off})
 			}
 			done++
 			break
 		}
 	}
+	replaced.Lock()
+	for _, l := range todo {
+		for i, w := range l.p.words {
+			if replaced.uuid != "" {
+				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
+			}
+			le.PutUint32(b[l.off+uint64(i)*4:], w)
+		}
+	}
+	replaced.Unlock()
 	return done, nil
 }
 

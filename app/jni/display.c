@@ -65,25 +65,35 @@ static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
 
+// The layer's frame rate goes with the next transaction where it changed (g_lock held).
+// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
+// iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
 // The app's DisplayLink, told when the pictures' size changes (the panel lays out by it, and
 // under hardware rendering its frames never reach the view's bitmap to say it themselves).
 static JavaVM* g_vm;
 static jclass g_display_link;
 static jmethodID g_on_frame_size;
 
-// The layer's frame rate goes with the next transaction where it changed (g_lock held). The
-// call is Android 11's, looked up: this library loads from 10.
 static void set_rate(ASurfaceTransaction* t) {
-  static void (*set)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
+  static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
+  static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
   static int looked;
   if (!looked) {
     looked = 1;
-    set = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))dlsym(RTLD_DEFAULT,
-                                                                                 "ASurfaceTransaction_setFrameRate");
+    set_strategy = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t))
+        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRateWithChangeStrategy");
+    set_compat = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))
+        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
-  if (!set || !g_layer || g_rate == g_rate_set) return;
-  set(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
-  g_rate_set = g_rate;
+  if (!g_layer || g_rate == g_rate_set) return;
+  if (set_strategy) {
+    set_strategy(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+                 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
+    g_rate_set = g_rate;
+  } else if (set_compat) {
+    set_compat(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    g_rate_set = g_rate;
+  }
 }
 
 static void send_released(int fd, uint32_t seq) {
@@ -227,8 +237,17 @@ static void serve(int fd) {
       for (int i = 0; slot < 0 && i < kBuffers; ++i)
         if (!g_buffers[i].buffer) slot = i;
       if (slot < 0) slot = (int)(id % kBuffers);
-      if (g_buffers[slot].buffer) AHardwareBuffer_release(g_buffers[slot].buffer);
-      g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d};
+      if (g_buffers[slot].buffer && g_buffers[slot].id == id) {
+        // The same buffer again (the host forgets what this end knows while the panel has no
+        // surface): the handle held stays. Both carry the buffer's id, which SurfaceFlinger
+        // caches the layer's buffers by; releasing the held one would uncache the id while the
+        // new handle is sent as cached, and each frame in it would be lost ("invalid buffer id").
+        AHardwareBuffer_release(buffer);
+        g_buffers[slot].width = p.c, g_buffers[slot].height = p.d;
+      } else {
+        if (g_buffers[slot].buffer) AHardwareBuffer_release(g_buffers[slot].buffer);
+        g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d};
+      }
       pthread_mutex_unlock(&g_lock);
     } else if (p.magic == kDisplayFrame) {
       pthread_mutex_lock(&g_lock);

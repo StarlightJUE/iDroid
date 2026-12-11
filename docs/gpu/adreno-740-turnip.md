@@ -22,7 +22,7 @@ device address, which the translator's shaders compute with in 64 bits. Turnip h
 compiler lowers 64-bit integers to pairs of 32-bit ones), and the other four as well, but for one:
 the calibrated timestamps, which Turnip's KGSL backend reads with
 `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`, which a Linux 5.15 vendor kernel does not have. The
-runtime takes a device without them (`metal2vulkan.patch`, `floor::CALIBRATION_EXTENSIONS`): its
+runtime takes a device without them (`gpu/patches/metal2vulkan`, `floor::CALIBRATION_EXTENSIONS`): its
 command buffers run untimed, as one that finds no timestamp pair does.
 
 ## How Turnip is loaded
