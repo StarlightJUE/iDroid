@@ -23,6 +23,7 @@
 #include <ctime>
 #include <utility>
 
+#include "bsd_fd.h"
 #include "hostlink.h"
 #include "iokit.h"
 #include "darwin.h"
@@ -404,50 +405,13 @@ Sys do_fcntl(const uint64_t* a) {
 }
 
 Sys do_getdirentries64(const uint64_t* a) {
-  int fd = static_cast<int>(a[0]);
-  uint8_t* out = gp<uint8_t>(a[1]);
-  size_t cap = a[2];
-  char buf[8192];
-  size_t used = 0;
-  while (true) {
-    off_t pos = lseek(fd, 0, SEEK_CUR);
-    long n = syscall(SYS_getdents64, fd, buf, sizeof buf < cap ? sizeof buf : cap);
-    if (n < 0) return Sys::fail(d::err(errno));
-    if (n == 0) break;
-    long i = 0;
-    bool full = false;
-    while (i < n) {
-      auto* e = reinterpret_cast<struct dirent64*>(buf + i);
-      size_t namlen = strlen(e->d_name);
-      size_t rec = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & ~size_t{7};
-      if (used + rec > cap) {
-        lseek(fd, pos, SEEK_SET);  // resume at this entry next time
-        full = true;
-        break;
-      }
-      uint8_t* r = out + used;
-      uint64_t ino = e->d_ino, seek = static_cast<uint64_t>(e->d_off);
-      uint16_t reclen = static_cast<uint16_t>(rec), nl = static_cast<uint16_t>(namlen);
-      memcpy(r, &ino, 8);
-      memcpy(r + 8, &seek, 8);
-      memcpy(r + 16, &reclen, 2);
-      memcpy(r + 18, &nl, 2);
-      r[20] = e->d_type;
-      memcpy(r + 21, e->d_name, namlen + 1);
-      used += rec;
-      pos = e->d_off;
-      i += e->d_reclen;
-    }
-    if (full || used) {
-      if (!full) lseek(fd, pos, SEEK_SET);
-      break;
-    }
-  }
-  if (a[3]) {
-    int64_t p = lseek(fd, 0, SEEK_CUR);
-    memcpy(gp<uint8_t>(a[3]), &p, 8);
-  }
-  return Sys::ok(used);
+  int64_t base = 0;
+  int e = 0;
+  int64_t n = bsd_fd::getdirentries64(static_cast<int>(a[0]), gp<uint8_t>(a[1]), a[2],
+                                     a[3] ? &base : nullptr, &e);
+  if (n < 0) return Sys::fail(e);
+  if (a[3]) memcpy(gp<uint8_t>(a[3]), &base, 8);
+  return Sys::ok(static_cast<uint64_t>(n));
 }
 
 // ulock: the low byte of op is the type (XNU: 1 COMPARE_AND_WAIT, 2 UNFAIR_LOCK,

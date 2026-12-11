@@ -73,6 +73,8 @@ uint64_t capabilities(int ncpu) {
 
 uint64_t g_timebase_numer = 1, g_timebase_denom = 1;
 
+uint64_t frequency() { return cntfrq(); }
+
 void install() {
   for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) {
     if (mmap(reinterpret_cast<void*>(addr), vm::kPage, PROT_READ | PROT_WRITE,
@@ -109,7 +111,7 @@ void install() {
   // mach_absolute_time() = CNTVCT + offset, in CNTVCT ticks; mach_timebase_info
   // gives the ratio to nanoseconds. The offset makes absolute time start near zero,
   // as after a boot.
-  uint64_t f = cntfrq();
+  uint64_t f = frequency();
   uint64_t a = 1000000000ull, b = f;
   while (b) { uint64_t t = a % b; a = b; b = t; }
   g_timebase_numer = 1000000000ull / a;
