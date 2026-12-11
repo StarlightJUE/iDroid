@@ -17,7 +17,12 @@
 //   when VK_FORMAT_R8G8B8A8_UNORM is present (matching PanVK's RGBA8888 AHB allocations); or
 // - loader-shim mode (Turnip, or IDROID_VULKAN_DIRECT=0): open Android's system loader through
 //   libadrenotools so the system loader presents over the driver's VK_ANDROID_native_buffer.
+// For PanVK (`panfrost`), it also wraps `vkGetDeviceProcAddr` / `vkWaitSemaphores`
+// (`vkWaitSemaphoresKHR`) so `VK_SEMAPHORE_WAIT_ANY_BIT` waits use short exponential-backoff
+// `nanosleep` polling instead of PanVK kbase's tight `sched_yield()` loop.
 // Where custom loading fails, it falls back to the system's libvulkan.so.
+#define _POSIX_C_SOURCE 200809L
+
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
@@ -26,33 +31,107 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <adrenotools/driver.h>
 
 typedef void (*VoidFunction)(void);
 typedef VoidFunction (*GetInstanceProcAddr)(void* instance, const char* name);
+typedef VoidFunction (*GetDeviceProcAddr)(void* device, const char* name);
 
 typedef struct {
     uint32_t format;
     uint32_t color_space;
 } SurfaceFormat;
 
+typedef struct {
+    int32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t semaphoreCount;
+    const uint64_t* pSemaphores;
+    const uint64_t* pValues;
+} SemaphoreWaitInfo;
+
 typedef int32_t (*GetSurfaceFormatsKHR)(void* phys, uint64_t surface, uint32_t* count,
                                         SurfaceFormat* formats);
+typedef int32_t (*WaitSemaphores)(void* device, const SemaphoreWaitInfo* info, uint64_t timeout);
 
 enum {
     kVkSuccess = 0,
+    kVkTimeout = 2,
     kVkIncomplete = 5,
-    kVkErrorOutOfHostMemory = -2,
+    kVkErrorOutOfHostMemory = -1,
     kVkErrorUnknown = -13,
+    kVkSemaphoreWaitAnyBit = 1u,
     kVkFormatR8G8B8A8Unorm = 37u,
     kVkFormatB8G8R8A8Unorm = 44u,
 };
 
 static GetInstanceProcAddr target;
+static GetDeviceProcAddr real_get_device_proc_addr;
 static GetSurfaceFormatsKHR real_get_surface_formats;
+static WaitSemaphores real_wait_semaphores;
 static bool direct_icd;
+static bool panfrost_driver;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int32_t shim_wait_semaphores(void* device, const SemaphoreWaitInfo* info,
+                                    uint64_t timeout) {
+    WaitSemaphores real = __atomic_load_n(&real_wait_semaphores, __ATOMIC_ACQUIRE);
+    if (!real) return kVkErrorUnknown;
+    if (!info || timeout == 0 || (info->flags & kVkSemaphoreWaitAnyBit) == 0) {
+        return real(device, info, timeout);
+    }
+    if (info->semaphoreCount <= 1) {
+        SemaphoreWaitInfo one = *info;
+        one.flags &= ~kVkSemaphoreWaitAnyBit;
+        return real(device, &one, timeout);
+    }
+
+    uint64_t start = monotonic_ns();
+    uint64_t deadline = (timeout > UINT64_MAX - start) ? UINT64_MAX : start + timeout;
+    uint64_t sleep_ns = 50000ull;
+    for (;;) {
+        int32_t r = real(device, info, 0);
+        if (r != kVkTimeout) return r;
+        uint64_t now = monotonic_ns();
+        if (now >= deadline) return kVkTimeout;
+        uint64_t rem = deadline - now;
+        uint64_t wait_ns = sleep_ns < rem ? sleep_ns : rem;
+        struct timespec req = {
+            (time_t)(wait_ns / 1000000000ull),
+            (long)(wait_ns % 1000000000ull),
+        };
+        nanosleep(&req, NULL);
+        if (sleep_ns < 1000000ull) {
+            sleep_ns *= 2;
+            if (sleep_ns > 1000000ull) sleep_ns = 1000000ull;
+        }
+    }
+}
+
+static VoidFunction shim_get_device_proc_addr(void* device, const char* name) {
+    GetDeviceProcAddr real_gdpa = __atomic_load_n(&real_get_device_proc_addr, __ATOMIC_ACQUIRE);
+    if (!real_gdpa) return NULL;
+    if (name && strcmp(name, "vkGetDeviceProcAddr") == 0)
+        return (VoidFunction)shim_get_device_proc_addr;
+    if (panfrost_driver && name &&
+        (strcmp(name, "vkWaitSemaphores") == 0 || strcmp(name, "vkWaitSemaphoresKHR") == 0)) {
+        WaitSemaphores fn = (WaitSemaphores)real_gdpa(device, name);
+        if (fn) {
+            __atomic_store_n(&real_wait_semaphores, fn, __ATOMIC_RELEASE);
+            return (VoidFunction)shim_wait_semaphores;
+        }
+    }
+    return real_gdpa(device, name);
+}
 
 static int32_t shim_get_surface_formats(void* phys, uint64_t surface, uint32_t* count,
                                         SurfaceFormat* formats) {
@@ -113,6 +192,7 @@ static void open_loader(void) {
     const char* name = getenv("IDROID_VULKAN_DRIVER_NAME");
     const char* direct_env = getenv("IDROID_VULKAN_DIRECT");
     if (!name || !name[0]) name = "libvulkan_freedreno.so";
+    panfrost_driver = strstr(name, "panfrost") != NULL;
     char dir_buf[PATH_MAX];
     const char* driver_dir = dir;
     if (dir && dir[0]) {
@@ -178,6 +258,22 @@ __attribute__((visibility("default"))) VoidFunction vkGetInstanceProcAddr(void* 
         if (fn) {
             __atomic_store_n(&real_get_surface_formats, fn, __ATOMIC_RELEASE);
             return (VoidFunction)shim_get_surface_formats;
+        }
+    }
+    if (panfrost_driver && instance && name) {
+        if (strcmp(name, "vkGetDeviceProcAddr") == 0) {
+            GetDeviceProcAddr fn = (GetDeviceProcAddr)target(instance, name);
+            if (fn) {
+                __atomic_store_n(&real_get_device_proc_addr, fn, __ATOMIC_RELEASE);
+                return (VoidFunction)shim_get_device_proc_addr;
+            }
+        } else if (strcmp(name, "vkWaitSemaphores") == 0 ||
+                   strcmp(name, "vkWaitSemaphoresKHR") == 0) {
+            WaitSemaphores fn = (WaitSemaphores)target(instance, name);
+            if (fn) {
+                __atomic_store_n(&real_wait_semaphores, fn, __ATOMIC_RELEASE);
+                return (VoidFunction)shim_wait_semaphores;
+            }
         }
     }
     return target(instance, name);
