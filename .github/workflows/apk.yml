@@ -122,12 +122,12 @@ jobs:
         env:
           BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
         run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
-      - name: Turnip and libadrenotools (gpu-host --driver)
+      - name: Turnip, PanVK and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
           brew install meson bison flex glslang
           python3 -m pip install --user --break-system-packages mako packaging pyyaml
-          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver panvk
 
       - name: Signing key
         env:

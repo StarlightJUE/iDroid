@@ -78,17 +78,21 @@ the app, puts the bundle into the root, and boots iOS with the options
 outside the app's sandbox; the frames reach the app's window through the same relay,
 which here only connects.
 
-Where the device's own driver is below the floor and the package carries Turnip
-(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
-hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
-is started again with `--driver` on the package's library directory, and Turnip draws:
-the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with, tried first at
-the next boot while the package and the system are the same (an update of either tries the
-device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
-bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
-with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
-built into it).
+Where the device's own driver is below the floor and the package carries a custom Mesa driver
+(`scripts/build-gpu.sh driver` for Turnip on Adreno 6xx/7xx, or `scripts/build-gpu.sh panvk`
+for PanVK on `mali_kbase` for MediaTek/ARM Mali, together with libadrenotools' hooks and
+`libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host is started again
+with `--driver` (and `--driver-name`) on the package's library directory: the Adreno
+740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) and the MediaTek
+Mali-G610 case ([docs/gpu/mediatek-mali-panvk.md](../docs/gpu/mediatek-mali-panvk.md)).
+`files/gpu-driver` keeps which driver the last host took a device with (`system`, `turnip`, or
+`panvk`), tried first at the next boot while the package and the system are the same (an update
+of either tries the device's own driver first again). The `driver` part needs Meson, Python's mako,
+packaging and pyyaml, flex, bison, glslangValidator and CMake; `TURNIP=FILE` takes a
+`libvulkan_freedreno.so` built elsewhere, with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and
+the copyright notices and terms of what is built into it). The `panvk` part fetches the pinned
+`panvk-kbase-v26.3.1` `libvulkan_panfrost.so` (verified by SHA-256) or takes `PANVK=FILE` (with
+optional `PANVK_NOTICES=FILE`).
 
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
@@ -267,10 +271,11 @@ split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
-`metal2vulkan.patch` makes five optional features per-device instead of part of the
+`metal2vulkan.patch` makes eight optional features per-device instead of part of the
 required floor (`robustImageAccess2`, `shaderClipDistance`,
 `shaderTessellationAndGeometryPointSize`, `multiViewport`,
-`vertexPipelineStoresAndAtomics`) and keeps `VK_EXT_external_memory_host` pointer imports
+`vertexPipelineStoresAndAtomics`, `logicOp`, `dualSrcBlend`, and
+`shaderOutputViewportIndex`) and keeps `VK_EXT_external_memory_host` pointer imports
 restricted to `HOST_COHERENT` memory types so cross-process IOSurface transfers continue
 through `reims-vgpu`'s Vulkan-mapped copy fallback.
 

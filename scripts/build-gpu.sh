@@ -27,6 +27,12 @@
 #           libvulkan_freedreno.so built elsewhere, with TURNIP_NOTICES=FILE, its notices (the
 #           Mesa it was built from, and the copyright notices and terms of what is built into
 #           it), which LICENSES.txt carries in place of those this build collects.
+#   panvk   Mesa PanVK built for Android on mali_kbase (/dev/mali0), for MediaTek/ARM Mali GPUs
+#           whose vendor Vulkan driver is below the floor (e.g. Mali-G610 on r32p1): fetches the
+#           pinned panvk-kbase-v26.3.1 libvulkan_panfrost.so (verified by SHA-256), builds
+#           libidroid_vulkan.so and libadrenotools' hooks into build/gpu/driver, and writes
+#           LICENSES.txt. PANVK=FILE takes a local libvulkan_panfrost.so (with optional
+#           PANVK_NOTICES=FILE). Can be combined with `driver` (`driver panvk`) to pack both.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 DIST=$GPU_OUT/dist
@@ -158,13 +164,23 @@ logged() {
     }
 }
 
-build_driver() {
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+build_driver_loader() {
     local D=$GPU_OUT/driver A=$GPU_OUT/adrenotools
+    local GEN="Unix Makefiles"
+    command -v ninja >/dev/null 2>&1 && GEN=Ninja
     mkdir -p "$D"
-    logged "$A-cmake.log" cmake -S "$GPU_SRC/libadrenotools" -B "$A" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    logged "$A-cmake.log" cmake -S "$GPU_SRC/libadrenotools" -B "$A" -G "$GEN" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29
-    logged "$A-ninja.log" ninja -C "$A"
+    logged "$A-build.log" cmake --build "$A" -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
     for hook in main_hook hook_impl file_redirect_hook gsl_alloc_hook; do
         "$NDK_BIN/llvm-strip" -o "$D/lib$hook.so" "$A/src/hook/lib$hook.so"
     done
@@ -177,6 +193,41 @@ build_driver() {
         -Wl,--exclude-libs,ALL "$A/libadrenotools.a" "$A/lib/linkernsbypass/liblinkernsbypass.a" \
         -landroid -ldl -llog -static-libstdc++
     "$NDK_BIN/llvm-strip" -o "$D/libidroid_vulkan.so" "$A/libidroid_vulkan.so"
+}
+
+write_driver_licenses() {
+    local D=$1
+    {
+        if [ -f "$D/libvulkan_freedreno.so" ]; then
+            if [ -n "${TURNIP:-}" ]; then
+                echo "== Turnip (libvulkan_freedreno.so), built elsewhere"
+                cat "$TURNIP_NOTICES"; echo
+            else
+                echo "== Mesa $(cat "$GPU_SRC/mesa/VERSION" 2>/dev/null) (Turnip, libvulkan_freedreno.so)"
+                cat "$GPU_SRC/mesa/docs/license.rst"; echo
+                turnip_notices
+            fi
+        fi
+        if [ -f "$D/libvulkan_panfrost.so" ]; then
+            if [ -n "${PANVK:-}" ] && [ -s "${PANVK_NOTICES:-}" ]; then
+                echo "== PanVK (libvulkan_panfrost.so), built elsewhere"
+                cat "$PANVK_NOTICES"; echo
+            elif [ -f "$GPU_OUT/panvk/NOTICE.md" ]; then
+                echo "== Mesa PanVK for Android / mali_kbase (libvulkan_panfrost.so, panvk-kbase-v26.3.1)"
+                cat "$GPU_OUT/panvk/NOTICE.md"; echo
+            else
+                echo "== Mesa PanVK for Android / mali_kbase (libvulkan_panfrost.so)"
+                echo "Mesa 26.3.0-devel PanVK (MIT) + mali_kbase userspace kmod (MIT) + Linux UAPI headers (GPL-2.0 WITH Linux-syscall-note)."; echo
+            fi
+        fi
+        echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
+        echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
+    } > "$D/LICENSES.txt"
+}
+
+build_driver() {
+    local D=$GPU_OUT/driver
+    build_driver_loader
     if [ -n "${TURNIP:-}" ]; then
         if [ ! -s "${TURNIP_NOTICES:-}" ]; then
             echo "TURNIP=$TURNIP needs TURNIP_NOTICES=FILE: its Mesa, and the copyright notices and terms of what is built into it" >&2
@@ -186,19 +237,53 @@ build_driver() {
     else
         build_turnip "$D"
     fi
-    {
-        if [ -n "${TURNIP:-}" ]; then
-            echo "== Turnip (libvulkan_freedreno.so), built elsewhere"
-            cat "$TURNIP_NOTICES"; echo
-        else
-            echo "== Mesa $(cat "$GPU_SRC/mesa/VERSION" 2>/dev/null) (Turnip, libvulkan_freedreno.so)"
-            cat "$GPU_SRC/mesa/docs/license.rst"; echo
-            turnip_notices
-        fi
-        echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
-        echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
-    } > "$D/LICENSES.txt"
+    write_driver_licenses "$D"
     echo "built $D"
+}
+
+build_panvk() {
+    local D=$GPU_OUT/driver P=$GPU_OUT/panvk
+    local PANVK_TAG=panvk-kbase-v26.3.1
+    local PANVK_URL="https://github.com/zenithblue-oss/panvk-kbase-android/releases/download/$PANVK_TAG/libvulkan_panfrost-android-aarch64.so"
+    local PANVK_SHA256="62c2b3f98ca987d5ab50b6f01e2d2c1c5b3ee995fe93666aa5da9415f65c3348"
+    local PANVK_NOTICE_URL="https://raw.githubusercontent.com/zenithblue-oss/panvk-kbase-android/$PANVK_TAG/NOTICE.md"
+    build_driver_loader
+    mkdir -p "$P"
+    if [ -n "${PANVK:-}" ]; then
+        if [ ! -f "$PANVK" ]; then
+            echo "PANVK=$PANVK does not exist" >&2
+            exit 1
+        fi
+        cp "$PANVK" "$D/libvulkan_panfrost.so"
+    else
+        local CACHED=$P/libvulkan_panfrost-android-aarch64.so
+        if [ ! -f "$CACHED" ] || [ "$(sha256_file "$CACHED")" != "$PANVK_SHA256" ]; then
+            echo "fetching $PANVK_TAG libvulkan_panfrost-android-aarch64.so..."
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL "$PANVK_URL" -o "$CACHED.tmp"
+            else
+                wget -qO "$CACHED.tmp" "$PANVK_URL"
+            fi
+            mv "$CACHED.tmp" "$CACHED"
+        fi
+        local GOT
+        GOT=$(sha256_file "$CACHED")
+        if [ "$GOT" != "$PANVK_SHA256" ]; then
+            echo "build-gpu.sh: panvk sha256 mismatch: expected $PANVK_SHA256, got $GOT" >&2
+            rm -f "$CACHED"
+            exit 1
+        fi
+        if [ ! -s "$P/NOTICE.md" ]; then
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL "$PANVK_NOTICE_URL" -o "$P/NOTICE.md" || rm -f "$P/NOTICE.md"
+            else
+                wget -qO "$P/NOTICE.md" "$PANVK_NOTICE_URL" || rm -f "$P/NOTICE.md"
+            fi
+        fi
+        cp "$CACHED" "$D/libvulkan_panfrost.so"
+    fi
+    write_driver_licenses "$D"
+    echo "built $D (panvk)"
 }
 
 # The copyright notices of every source and header built into Turnip (each object's, as `ninja -t
@@ -279,6 +364,7 @@ for part in "$@"; do
         host) build_host ;;
         record) build_record ;;
         driver) build_driver ;;
-        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver)" >&2; exit 2 ;;
+        panvk) build_panvk ;;
+        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver, panvk)" >&2; exit 2 ;;
     esac
 done

@@ -1,0 +1,41 @@
+# MediaTek Mali GPUs through Mesa PanVK (`mali_kbase`)
+
+On MediaTek Dimensity devices whose vendor Mali Vulkan driver is below `metal2vulkan-runtime`'s floor — such as the **Redmi Note 12T Pro (`pearl`, MT6895 / Dimensity 8200-Ultra, Mali-G610 MC6)** — `gpu-host` can load the open-source **Mesa PanVK** Vulkan driver (`libvulkan_panfrost.so`) built against Android's `mali_kbase` kernel interface (`/dev/mali0`) via `libadrenotools` (`gpu-host --driver DIR --driver-name libvulkan_panfrost.so`).
+
+## Why stock MediaTek Mali drivers fail the floor
+
+1. **Vendor `r32p1` / Vulkan 1.1 drivers (MT6895 / Mali-G610 MC6)**:
+   - Inspected kernel source (`drivers/gpu/mediatek/mali-valhall/gpu/arm/midgard/Makefile` and `include/uapi/gpu/arm/midgard/csf/mali_kbase_csf_ioctl.h`): the MT6895 kernel module `mali_kbase_mt6895.ko` ships DDK **`r32p1-01eac0`** with CSF UK version **`1.18`**.
+   - The paired proprietary userspace driver (`vulkan.mali.so` / `libGLES_mali.so`) on `r32p1` exposes **Vulkan 1.1** (ARM's Mali DDK only added Vulkan 1.3 in `r38p1+`), so `metal2vulkan_runtime::floor::decide` rejects it immediately with `Missing::Version(..., below 1.3)`.
+   - Even newer vendor Mali drivers below `r54p3` (for example `r44p1` on Mali-G615 or `r49p1` on Mali-G720/G925) frequently omit `shaderInt64`, `VK_EXT_robustness2::nullDescriptor`, `logicOp`, `dualSrcBlend`, or `shaderOutputViewportIndex`.
+2. **Per-feature floor relaxation (`gpu/patches/metal2vulkan.patch`)**:
+   - `shaderInt64` cannot be relaxed because Metal buffers lower directly to 64-bit `bufferDeviceAddress` pointers.
+   - `logicOp`, `dualSrcBlend`, and `shaderOutputViewportIndex` are now optional per-device capabilities in `floor.rs` (the `metal2vulkan` translator already rejects pipelines/shaders that use them on devices without support), complementing the five optional features previously relaxed for Mali-G715 (`robustImageAccess2`, `shaderClipDistance`, `shaderTessellationAndGeometryPointSize`, `multiViewport`, `vertexPipelineStoresAndAtomics`).
+
+## Why PanVK on `mali_kbase` works on MT6895 / Mali-G610
+
+`zenithblue-oss/panvk-kbase-android` (`panvk-kbase-v26.3.1`, Mesa `26.3.0-devel`) provides a universal Android `libvulkan_panfrost.so` targeting `mali_kbase` (`/dev/mali0`) for Valhall v10+ CSF GPUs (including Mali-G610 `0xa8670000`) and exporting both Android `HMI` and Vulkan ICD symbols (`vk_icdGetInstanceProcAddr` et al.):
+
+- **Kernel CSF uAPI 1.18 compatibility**: Verified against the MT6895 kernel headers:
+  - `KBASE_IOCTL_VERSION_CHECK` (ioctl 52): `1.18`
+  - `KBASE_IOCTL_CS_QUEUE_GROUP_CREATE` (ioctl 42): 32-byte layout
+  - `KBASE_IOCTL_CS_TILER_HEAP_INIT` (ioctl 48): 16-byte layout
+  - `KBASE_IOCTL_MEM_ALLOC` (ioctl 5): 32-byte fallback when `KBASE_IOCTL_MEM_ALLOC_EX` returns `ENOTTY`
+  - `KBASE_IOCTL_MEM_IMPORT` (ioctl 22): 24-byte Arm layout
+- **Vulkan capabilities**: Exposes Vulkan 1.4.363, `shaderInt64`, `bufferDeviceAddress`, `VK_EXT_robustness2` (`nullDescriptor`, `robustImageAccess2`), `VK_EXT_line_rasterization` (`bresenhamLines`), `VK_EXT_attachment_feedback_loop_layout`, `VK_EXT_rasterization_order_attachment_access`, `logicOp`, `dualSrcBlend`, `shaderOutputLayer`, `shaderOutputViewportIndex`, `1 << 20` update-after-bind descriptors, and UMA memory types covering `PRIVATE_MEMORY`, `RING_MEMORY`, and `SHARED_MEMORY`.
+
+## How `gpu-host` and `Gpu.java` load PanVK
+
+- `gpu/host/gpu-host.cpp` accepts `--driver-name NAME` alongside `--driver DIR`, setting `IDROID_VULKAN_DRIVER_NAME` before `dlopen`ing `libidroid_vulkan.so` (`gpu/host/vulkan_shim.c`), which calls `adrenotools_open_libvulkan(..., ADRENOTOOLS_DRIVER_CUSTOM, ...)` to load `DIR/libvulkan_panfrost.so` inside an isolated linker namespace in place of the vendor `vulkan.*.so` HAL.
+- `app/src/dev/idroid/panel/Gpu.java` probes `Driver.SYSTEM`, `Driver.PANVK` (`libvulkan_panfrost.so`), and `Driver.TURNIP` (`libvulkan_freedreno.so`), preferring `PANVK` ahead of `TURNIP` when `/dev/mali0` is present without `/dev/kgsl-3d0`, and caching the working driver id (`"system"`, `"turnip"`, or `"panvk"`) in `files/gpu-driver`.
+- When launching PanVK, `Gpu.java` passes `--env PANVK_DEBUG=wsi_no_afbc` (analogous to `TU_DEBUG=noubwc` on Adreno 740) so presented `AHardwareBuffer` swapchain images stay linear and avoid AFBC modifier/alignment mismatches with MediaTek's gralloc/SurfaceFlinger stack. Users can override this in `files/gpu-host.args` (e.g., `--env` followed by `PANVK_DEBUG=`).
+
+## Building
+
+```sh
+scripts/gpu-sources.sh
+scripts/build-gpu.sh lib host panvk
+scripts/build.sh
+```
+
+`scripts/build-gpu.sh panvk` fetches the pinned `panvk-kbase-v26.3.1` `libvulkan_panfrost-android-aarch64.so` (verified by SHA-256), builds `libadrenotools` hooks and `libidroid_vulkan.so` into `build/gpu/driver/`, and writes the combined notices to `build/gpu/driver/LICENSES.txt`. You can also supply your own build via `PANVK=/path/to/libvulkan_panfrost.so` (and optional `PANVK_NOTICES=FILE`).

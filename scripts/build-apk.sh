@@ -7,9 +7,21 @@
 # Debuggable, so that run-as can put the firmware into its data directory.
 set -e
 cd "$(dirname "$0")/.."
-SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
+if [ -n "$ANDROID_HOME" ]; then
+  SDK="$ANDROID_HOME"
+elif [ -d "$HOME/dev/env/android-sdk" ]; then
+  SDK="$HOME/dev/env/android-sdk"
+elif [ -d "$HOME/Android/Sdk" ]; then
+  SDK="$HOME/Android/Sdk"
+else
+  SDK="$HOME/dev/env/android-sdk"
+fi
 BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
-JAR="$SDK/platforms/android-36/android.jar"
+if [ -f "$SDK/platforms/android-36/android.jar" ]; then
+  JAR="$SDK/platforms/android-36/android.jar"
+else
+  JAR="$SDK/platforms/$(ls "$SDK/platforms" | sort -V | tail -1)/android.jar"
+fi
 O=build/apk
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
@@ -58,9 +70,10 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
   fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu $([ -d assets/gpu-watch ] && echo assets/gpu-watch))
-  # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
-  # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
-  if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
+  # Custom Vulkan drivers and what loads them (scripts/build-gpu.sh driver / panvk), which
+  # the host takes where the device's own driver is below the floor (app/src/.../Gpu.java),
+  # with their licenses.
+  if [ -f build/gpu/driver/libidroid_vulkan.so ] && { [ -f build/gpu/driver/libvulkan_freedreno.so ] || [ -f build/gpu/driver/libvulkan_panfrost.so ]; }; then
     cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
     DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
     (cd "$O" && zip -q base.apk $DRIVER_LIBS)
@@ -81,7 +94,9 @@ if command -v go >/dev/null; then
   MODS="$(go env GOMODCACHE)"
   mkdir -p "$O/assets"
   {
-    echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE"; echo
+    echo "== Go $(go env GOVERSION)"
+    if [ -f "$(go env GOROOT)/LICENSE" ]; then cat "$(go env GOROOT)/LICENSE"; else echo "(BSD-3-Clause: https://go.dev/LICENSE)"; fi
+    echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
       lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"
@@ -94,8 +109,8 @@ if command -v go >/dev/null; then
 else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
-# The licenses of Turnip and libadrenotools, where the package carries them (above).
-if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
+# The licenses of Turnip/PanVK and libadrenotools, where the package carries them (above).
+if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ] && [ -f build/gpu/driver/LICENSES.txt ]; then
   mkdir -p "$O/assets"
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)

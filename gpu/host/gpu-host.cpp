@@ -2898,14 +2898,15 @@ static void exit_on_sigterm() {
   }).detach();
 }
 
-// --driver DIR: Vulkan through the driver in DIR (libvulkan_freedreno.so, Mesa's Turnip) in
-// place of the device's own, where that is below metal2vulkan's floor. libidroid_vulkan.so
-// beside this program (vulkan_shim.c) is then the Vulkan loader the library opens: its soname is
-// libvulkan.so.1, the first name metal2vulkan's runtime opens, so loaded here first it is the
-// one the library finds; it opens the system's loader through libadrenotools, which has that
-// loader take the driver in DIR. The library's compile helpers, processes of their own that
-// open a device too, preload it (LD_PRELOAD), so they compile with the same driver.
-static bool use_driver(const char* dir) {
+// --driver DIR [--driver-name NAME]: Vulkan through the driver NAME (default
+// libvulkan_freedreno.so, Mesa's Turnip; or libvulkan_panfrost.so, Mesa PanVK on mali_kbase)
+// in DIR in place of the device's own, where that is below metal2vulkan's floor.
+// libidroid_vulkan.so beside this program (vulkan_shim.c) is then the Vulkan loader the library
+// opens: its soname is libvulkan.so.1, the first name metal2vulkan's runtime opens, so loaded here
+// first it is the one the library finds; it opens the system's loader through libadrenotools,
+// which has that loader take the driver in DIR. The library's compile helpers, processes of their
+// own that open a device too, preload it (LD_PRELOAD), so they compile with the same driver.
+static bool use_driver(const char* dir, const char* name) {
   char exe[4096];
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   if (n <= 0) return false;
@@ -2918,12 +2919,15 @@ static bool use_driver(const char* dir) {
   if (driver.empty() || driver.back() != '/') driver += '/';
   setenv("IDROID_VULKAN_DRIVER_DIR", driver.c_str(), 1);
   setenv("IDROID_VULKAN_HOOK_DIR", here.c_str(), 1);
+  if (name && name[0]) setenv("IDROID_VULKAN_DRIVER_NAME", name, 1);
+  const char* effective_name = getenv("IDROID_VULKAN_DRIVER_NAME");
+  if (!effective_name || !effective_name[0]) effective_name = "libvulkan_freedreno.so";
   setenv("LD_PRELOAD", shim.c_str(), 1);
   if (!dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
     fprintf(stderr, "gpu-host: --driver: %s\n", dlerror());
     return false;
   }
-  fprintf(stderr, "gpu-host: Vulkan through the driver in %s\n", driver.c_str());
+  fprintf(stderr, "gpu-host: Vulkan through %s in %s\n", effective_name, driver.c_str());
   return true;
 }
 
@@ -2932,6 +2936,7 @@ int main(int argc, char** argv) {
   int arg = 1;
   const char* relay = nullptr;
   const char* driver = nullptr;
+  const char* driver_name = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
@@ -2961,6 +2966,8 @@ int main(int argc, char** argv) {
       free(pair);
     } else if (!strcmp(argv[arg], "--driver") && arg + 1 < argc) {
       driver = argv[++arg];
+    } else if (!strcmp(argv[arg], "--driver-name") && arg + 1 < argc) {
+      driver_name = argv[++arg];
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
     } else {
@@ -2969,25 +2976,31 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] [--driver DIR] SOCKET\n"
-            "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
-            "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
-            "                   every surface is copied)\n"
-            "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
-            "                   long, its encoders, each render pass's first colour, load, store and draws\n"
-            "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
-            "                   it sets, with the draws made with it, its scissors and its fragment\n"
-            "                   textures; every texture with the low bits of its object\n"
-            "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
-            "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
-            "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
-            "                   device's own, by libidroid_vulkan.so beside this program\n"
-            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
-            "                   command that runs the display link's relay as the app's user\n");
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] [--driver DIR [--driver-name NAME]] SOCKET\n"
+            "  SOCKET              \"@name\" is a socket in the abstract namespace\n"
+            "  --surface-ram N     the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
+            "                      every surface is copied)\n"
+            "  --trace             -v, and a line for each command buffer the GPU completed: when it ran, how\n"
+            "                      long, its encoders, each render pass's first colour, load, store and draws\n"
+            "  --trace-draws       --trace, and in each render pass the fragment function of every pipeline\n"
+            "                      it sets, with the draws made with it, its scissors and its fragment\n"
+            "                      textures; every texture with the low bits of its object\n"
+            "  --env NAME=VALUE    the environment variable, set before the library is loaded\n"
+            "  --no-batch          the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --driver DIR        Vulkan through a custom driver in DIR (libvulkan_freedreno.so for Adreno/Turnip,\n"
+            "                      libvulkan_panfrost.so for Mali/PanVK) in place of the device's own, by\n"
+            "                      libidroid_vulkan.so beside this program\n"
+            "  --driver-name NAME  the driver .so file in DIR (default libvulkan_freedreno.so)\n"
+            "  --display RELAY     the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
+            "                      command that runs the display link's relay as the app's user\n");
+    return 2;
+  }
+  if (driver_name && !driver) {
+    fprintf(stderr, "gpu-host: --driver-name requires --driver DIR\n");
     return 2;
   }
   const char* path = argv[arg];
-  if (driver && !use_driver(driver)) return 1;
+  if (driver && !use_driver(driver, driver_name)) return 1;
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;

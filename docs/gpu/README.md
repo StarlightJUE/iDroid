@@ -16,3 +16,7 @@ drivers). For build instructions, architecture overview, and test commands, see
   Snapdragon 8 Gen 2 is below metal2vulkan's floor, how `gpu-host --driver` loads Turnip through
   libadrenotools, the optional calibrated timestamps, and the `TP_UBWC_FLAG_HINT` mismatch behind
   diamond-shaped black dots.
+- [MediaTek Mali GPUs through Mesa PanVK (`mali_kbase`)](mediatek-mali-panvk.md) — why stock
+  MediaTek Mali drivers (e.g. MT6895 / Mali-G610 `r32p1`) fail `metal2vulkan-runtime`'s floor,
+  how `gpu-host --driver --driver-name libvulkan_panfrost.so` loads PanVK-kbase via
+  libadrenotools, and the `PANVK_DEBUG=wsi_no_afbc` setting for presented buffers.
