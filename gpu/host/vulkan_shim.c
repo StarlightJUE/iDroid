@@ -19,7 +19,12 @@
 //   libadrenotools so the system loader presents over the driver's VK_ANDROID_native_buffer.
 // For PanVK (`panfrost`), it also wraps `vkGetDeviceProcAddr` / `vkWaitSemaphores`
 // (`vkWaitSemaphoresKHR`) so `VK_SEMAPHORE_WAIT_ANY_BIT` waits use short exponential-backoff
-// `nanosleep` polling instead of PanVK kbase's tight `sched_yield()` loop.
+// `nanosleep` polling instead of PanVK kbase's tight `sched_yield()` loop, and masks
+// `VkPhysicalDeviceRobustness2FeaturesEXT::nullDescriptor` to `VK_FALSE` in
+// `vkGetPhysicalDeviceFeatures2` / `vkGetPhysicalDeviceFeatures2KHR` (unless
+// `IDROID_PANVK_NULL_DESCRIPTOR=1`) so `metal2vulkan-runtime` uses its guarded `null_fallback`
+// descriptors instead of PanVK Valhall `v10` null descriptors that fault at VA
+// `0x0000000010000000` (`Group 1 CS_FAULT 0x5b`), while keeping `robustImageAccess2` enabled.
 // Where custom loading fails, it falls back to the system's libvulkan.so.
 #define _POSIX_C_SOURCE 200809L
 
@@ -27,6 +32,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,9 +59,28 @@ typedef struct {
     const uint64_t* pValues;
 } SemaphoreWaitInfo;
 
+typedef struct VkChainOut {
+    int32_t sType;
+    struct VkChainOut* pNext;
+} VkChainOut;
+
+typedef struct {
+    int32_t sType;
+    void* pNext;
+} PhysicalDeviceFeatures2Header;
+
+typedef struct {
+    int32_t sType;
+    void* pNext;
+    uint32_t robustBufferAccess2;
+    uint32_t robustImageAccess2;
+    uint32_t nullDescriptor;
+} Robustness2FeaturesEXT;
+
 typedef int32_t (*GetSurfaceFormatsKHR)(void* phys, uint64_t surface, uint32_t* count,
                                         SurfaceFormat* formats);
 typedef int32_t (*WaitSemaphores)(void* device, const SemaphoreWaitInfo* info, uint64_t timeout);
+typedef void (*GetPhysicalDeviceFeatures2)(void* phys, PhysicalDeviceFeatures2Header* features);
 
 enum {
     kVkSuccess = 0,
@@ -66,14 +91,25 @@ enum {
     kVkSemaphoreWaitAnyBit = 1u,
     kVkFormatR8G8B8A8Unorm = 37u,
     kVkFormatB8G8R8A8Unorm = 44u,
+    kVkStructureTypePhysicalDeviceRobustness2FeaturesExt = 1000286000,
 };
+
+_Static_assert(offsetof(PhysicalDeviceFeatures2Header, pNext) == 8,
+               "PhysicalDeviceFeatures2Header.pNext offset must match Vulkan ABI");
+_Static_assert(offsetof(Robustness2FeaturesEXT, pNext) == 8,
+               "Robustness2FeaturesEXT.pNext offset must match Vulkan ABI");
+_Static_assert(offsetof(Robustness2FeaturesEXT, nullDescriptor) == 24,
+               "Robustness2FeaturesEXT.nullDescriptor offset must match Vulkan ABI");
 
 static GetInstanceProcAddr target;
 static GetDeviceProcAddr real_get_device_proc_addr;
 static GetSurfaceFormatsKHR real_get_surface_formats;
 static WaitSemaphores real_wait_semaphores;
+static GetPhysicalDeviceFeatures2 real_get_physical_device_features2;
+static GetPhysicalDeviceFeatures2 real_get_physical_device_features2_khr;
 static bool direct_icd;
 static bool panfrost_driver;
+static bool panfrost_keep_null_descriptor;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static uint64_t monotonic_ns(void) {
@@ -186,13 +222,42 @@ static int32_t shim_get_surface_formats(void* phys, uint64_t surface, uint32_t* 
     return n < kept ? kVkIncomplete : kVkSuccess;
 }
 
+static void mask_panfrost_features2(PhysicalDeviceFeatures2Header* features) {
+    if (!features || panfrost_keep_null_descriptor) return;
+    for (VkChainOut* s = (VkChainOut*)features->pNext; s; s = s->pNext) {
+        if (s->sType == kVkStructureTypePhysicalDeviceRobustness2FeaturesExt) {
+            ((Robustness2FeaturesEXT*)s)->nullDescriptor = 0;
+        }
+    }
+}
+
+static void shim_get_physical_device_features2(void* phys,
+                                               PhysicalDeviceFeatures2Header* features) {
+    GetPhysicalDeviceFeatures2 real =
+        __atomic_load_n(&real_get_physical_device_features2, __ATOMIC_ACQUIRE);
+    if (!real) return;
+    real(phys, features);
+    mask_panfrost_features2(features);
+}
+
+static void shim_get_physical_device_features2_khr(void* phys,
+                                                   PhysicalDeviceFeatures2Header* features) {
+    GetPhysicalDeviceFeatures2 real =
+        __atomic_load_n(&real_get_physical_device_features2_khr, __ATOMIC_ACQUIRE);
+    if (!real) return;
+    real(phys, features);
+    mask_panfrost_features2(features);
+}
+
 static void open_loader(void) {
     const char* dir = getenv("IDROID_VULKAN_DRIVER_DIR");
     const char* hooks = getenv("IDROID_VULKAN_HOOK_DIR");
     const char* name = getenv("IDROID_VULKAN_DRIVER_NAME");
     const char* direct_env = getenv("IDROID_VULKAN_DIRECT");
+    const char* keep_null_env = getenv("IDROID_PANVK_NULL_DESCRIPTOR");
     if (!name || !name[0]) name = "libvulkan_freedreno.so";
     panfrost_driver = strstr(name, "panfrost") != NULL;
+    panfrost_keep_null_descriptor = keep_null_env && keep_null_env[0] == '1';
     char dir_buf[PATH_MAX];
     const char* driver_dir = dir;
     if (dir && dir[0]) {
@@ -273,6 +338,20 @@ __attribute__((visibility("default"))) VoidFunction vkGetInstanceProcAddr(void* 
             if (fn) {
                 __atomic_store_n(&real_wait_semaphores, fn, __ATOMIC_RELEASE);
                 return (VoidFunction)shim_wait_semaphores;
+            }
+        } else if (!panfrost_keep_null_descriptor &&
+                   strcmp(name, "vkGetPhysicalDeviceFeatures2") == 0) {
+            GetPhysicalDeviceFeatures2 fn = (GetPhysicalDeviceFeatures2)target(instance, name);
+            if (fn) {
+                __atomic_store_n(&real_get_physical_device_features2, fn, __ATOMIC_RELEASE);
+                return (VoidFunction)shim_get_physical_device_features2;
+            }
+        } else if (!panfrost_keep_null_descriptor &&
+                   strcmp(name, "vkGetPhysicalDeviceFeatures2KHR") == 0) {
+            GetPhysicalDeviceFeatures2 fn = (GetPhysicalDeviceFeatures2)target(instance, name);
+            if (fn) {
+                __atomic_store_n(&real_get_physical_device_features2_khr, fn, __ATOMIC_RELEASE);
+                return (VoidFunction)shim_get_physical_device_features2_khr;
             }
         }
     }
