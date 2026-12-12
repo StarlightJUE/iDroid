@@ -233,11 +233,11 @@ final class Gpu {
     /**
      * The host's options for a driver: none for the device's own; for Turnip, --driver with
      * `TU_DEBUG=noubwc`; for PanVK, --driver and --driver-name `libvulkan_panfrost.so` with
-     * `PANVK_DEBUG=wsi_no_afbc` so presented AHardwareBuffers stay linear and avoid AFBC layout
-     * mismatches with vendor compositors, plus `PANVK_TLS_SPARSE=0` so sparse `shader_present`
-     * masks (e.g. MT6895 Mali-G610 MC6 `0x130013`, 6 cores across 21 core IDs) use fully backed
-     * device TLS instead of sparse `KBASE_IOCTL_MEM_ALIAS` regions that trigger `FATAL_CS_BUS_FAULT`
-     * on Valhall `v10` CSF. `gpu-host.args`, after these, can override either environment variable.
+     * zero-copy `hidl-mapper4` AFBC presentation through Android's loader by default (overridable
+     * via `gpu-host.args`), plus `PANVK_TLS_SPARSE=0` so sparse `shader_present` core masks (e.g.
+     * MT6895 Mali-G610 MC6 `0x130013`, 6 cores across 21 core IDs) use fully backed device TLS
+     * instead of sparse `KBASE_IOCTL_MEM_ALIAS` regions that trigger `FATAL_CS_BUS_FAULT` on
+     * Valhall `v10` CSF.
      */
     private static List<String> driver(Context c, Driver drv) {
         List<String> o = new ArrayList<>();
@@ -246,8 +246,7 @@ final class Gpu {
         if (drv == Driver.TURNIP) {
             Collections.addAll(o, "--env", "TU_DEBUG=noubwc", "--driver", libs, "--driver-name", TURNIP);
         } else if (drv == Driver.PANVK) {
-            Collections.addAll(o, "--env", "PANVK_DEBUG=wsi_no_afbc",
-                    "--env", "PANVK_TLS_SPARSE=0",
+            Collections.addAll(o, "--env", "PANVK_TLS_SPARSE=0",
                     "--driver", libs, "--driver-name", PANVK);
         }
         return o;
@@ -384,12 +383,14 @@ final class Gpu {
         Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest (capped at 60 Hz on PanVK).
+        // iOS draws as often as this screen refreshes at its fastest (capped at 120 Hz on PanVK).
         float fastest = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (drv != Driver.PANVK && Math.round(fastest) > 60)
-            Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        int refreshHz = Math.round(fastest);
+        if (drv == Driver.PANVK && refreshHz > 120) refreshHz = 120;
+        if (refreshHz > 60)
+            Collections.addAll(o, "--refresh", String.valueOf(refreshHz));
         return o;
     }
 

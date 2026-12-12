@@ -10,13 +10,14 @@
 // once gpu-host has loaded it (and the library's compile helpers have it preloaded, LD_PRELOAD)
 // it is the loader the runtime finds. Its exported symbol, vkGetInstanceProcAddr, opens at its
 // first call either:
-// - direct ICD mode (default when the driver name contains "panfrost", or when
-//   IDROID_VULKAN_DIRECT=1): dlopen DIR/NAME directly and forward via vk_icdGetInstanceProcAddr
-//   so PanVK's own VK_KHR_android_surface / AHB swapchain (cpu-linear-probe fallback) runs without
-//   Android's /system/lib64/libvulkan.so or HIDL mapper@4.0, filtering VK_FORMAT_B8G8R8A8_UNORM out
-//   when VK_FORMAT_R8G8B8A8_UNORM is present (matching PanVK's RGBA8888 AHB allocations); or
-// - loader-shim mode (Turnip, or IDROID_VULKAN_DIRECT=0): open Android's system loader through
-//   libadrenotools so the system loader presents over the driver's VK_ANDROID_native_buffer.
+// - loader-shim mode (default for both Turnip and HIDL4-patched PanVK, or when
+//   IDROID_VULKAN_DIRECT=0): open Android's system loader through libadrenotools so the system
+//   loader presents over the driver's VK_ANDROID_native_buffer (zero-copy AFBC via hidl-mapper4),
+//   injecting missing WSI sync extensions on Android 15 `libvulkan.so` in `shim_create_device`; or
+// - direct ICD mode (when IDROID_VULKAN_DIRECT=1, or automatic fallback on PanVK if
+//   libadrenotools fails): dlopen DIR/NAME directly and forward via vk_icdGetInstanceProcAddr
+//   (enabling `PANVK_DEBUG=wsi_no_afbc` if unset for linear `cpu-linear-probe` presentation),
+//   filtering VK_FORMAT_B8G8R8A8_UNORM out when VK_FORMAT_R8G8B8A8_UNORM is present.
 // For PanVK (`panfrost`), it also wraps `vkGetDeviceProcAddr` / `vkWaitSemaphores`
 // (`vkWaitSemaphoresKHR`) so `VK_SEMAPHORE_WAIT_ANY_BIT` waits use short exponential-backoff
 // `nanosleep` polling instead of PanVK kbase's tight `sched_yield()` loop, masks
@@ -83,12 +84,27 @@ typedef struct {
 
 typedef struct {
     int32_t sType;
+    const void* pNext;
+    uint32_t flags;
+    uint32_t queueCreateInfoCount;
+    const void* pQueueCreateInfos;
+    uint32_t enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
+    const void* pEnabledFeatures;
+} DeviceCreateInfo;
+
+typedef struct {
+    int32_t sType;
     void* pNext;
     uint32_t robustBufferAccess2;
     uint32_t robustImageAccess2;
     uint32_t nullDescriptor;
 } Robustness2FeaturesEXT;
 
+typedef int32_t (*CreateDevice)(void* phys, const DeviceCreateInfo* create_info,
+                                const void* allocator, void* device_out);
 typedef int32_t (*GetSurfaceFormatsKHR)(void* phys, uint64_t surface, uint32_t* count,
                                         SurfaceFormat* formats);
 typedef int32_t (*EnumerateDeviceExtensionProperties)(void* phys, const char* layer_name,
@@ -108,6 +124,11 @@ enum {
     kVkStructureTypePhysicalDeviceRobustness2FeaturesExt = 1000286000,
 };
 
+_Static_assert(sizeof(DeviceCreateInfo) == 72, "DeviceCreateInfo size must match VkDeviceCreateInfo");
+_Static_assert(offsetof(DeviceCreateInfo, enabledExtensionCount) == 48,
+               "DeviceCreateInfo.enabledExtensionCount offset must match VkDeviceCreateInfo");
+_Static_assert(offsetof(DeviceCreateInfo, ppEnabledExtensionNames) == 56,
+               "DeviceCreateInfo.ppEnabledExtensionNames offset must match VkDeviceCreateInfo");
 _Static_assert(sizeof(ExtensionProperties) == 260,
                "ExtensionProperties size must match VkExtensionProperties");
 _Static_assert(offsetof(ExtensionProperties, specVersion) == 256,
@@ -121,6 +142,8 @@ _Static_assert(offsetof(Robustness2FeaturesEXT, nullDescriptor) == 24,
 
 static GetInstanceProcAddr target;
 static GetDeviceProcAddr real_get_device_proc_addr;
+static CreateDevice real_create_device;
+static EnumerateDeviceExtensionProperties real_enum_exts_for_create;
 static GetSurfaceFormatsKHR real_get_surface_formats;
 static EnumerateDeviceExtensionProperties real_enumerate_device_extension_properties;
 static WaitSemaphores real_wait_semaphores;
@@ -327,6 +350,34 @@ static void shim_get_physical_device_features2_khr(void* phys,
     mask_panfrost_features2(features);
 }
 
+static bool try_open_direct_icd(const char* driver_dir, const char* name) {
+    char full_path[PATH_MAX];
+    int written = snprintf(full_path, sizeof(full_path), "%s%s", driver_dir, name);
+    if (written <= 0 || (size_t)written >= sizeof(full_path)) return false;
+
+    if (panfrost_driver) {
+        setenv("PANVK_DEBUG", "wsi_no_afbc", 0);
+    }
+    void* icd = dlopen(full_path, RTLD_NOW | RTLD_LOCAL);
+    if (!icd) {
+        const char* err = dlerror();
+        fprintf(stderr, "libidroid_vulkan: dlopen %s failed: %s\n", full_path, err ? err : "?");
+        return false;
+    }
+
+    GetInstanceProcAddr gipa = (GetInstanceProcAddr)dlsym(icd, "vk_icdGetInstanceProcAddr");
+    if (!gipa) gipa = (GetInstanceProcAddr)dlsym(icd, "vkGetInstanceProcAddr");
+    if (!gipa) {
+        fprintf(stderr, "libidroid_vulkan: %s lacks vk_icdGetInstanceProcAddr\n", full_path);
+        return false;
+    }
+
+    target = gipa;
+    direct_icd = true;
+    fprintf(stderr, "libidroid_vulkan: direct ICD %s\n", full_path);
+    return true;
+}
+
 static void open_loader(void) {
     const char* dir = getenv("IDROID_VULKAN_DRIVER_DIR");
     const char* hooks = getenv("IDROID_VULKAN_HOOK_DIR");
@@ -352,31 +403,9 @@ static void open_loader(void) {
         }
     }
 
-    bool want_direct = (direct_env && direct_env[0] == '1') ||
-                       (!(direct_env && direct_env[0] == '0') && strstr(name, "panfrost") != NULL);
-    if (want_direct && driver_dir && driver_dir[0]) {
-        char full_path[PATH_MAX];
-        int written = snprintf(full_path, sizeof(full_path), "%s%s", driver_dir, name);
-        if (written > 0 && (size_t)written < sizeof(full_path)) {
-            void* icd = dlopen(full_path, RTLD_NOW | RTLD_LOCAL);
-            if (icd) {
-                GetInstanceProcAddr gipa =
-                    (GetInstanceProcAddr)dlsym(icd, "vk_icdGetInstanceProcAddr");
-                if (!gipa) gipa = (GetInstanceProcAddr)dlsym(icd, "vkGetInstanceProcAddr");
-                if (gipa) {
-                    target = gipa;
-                    direct_icd = true;
-                    fprintf(stderr, "libidroid_vulkan: direct ICD %s\n", full_path);
-                    return;
-                }
-                fprintf(stderr, "libidroid_vulkan: %s lacks vk_icdGetInstanceProcAddr\n",
-                        full_path);
-            } else {
-                const char* err = dlerror();
-                fprintf(stderr, "libidroid_vulkan: dlopen %s failed: %s\n", full_path,
-                        err ? err : "?");
-            }
-        }
+    bool want_direct = direct_env && direct_env[0] == '1';
+    if (want_direct && driver_dir && driver_dir[0] && try_open_direct_icd(driver_dir, name)) {
+        return;
     }
 
     void* loader = NULL;
@@ -386,11 +415,95 @@ static void open_loader(void) {
     if (loader) {
         fprintf(stderr, "libidroid_vulkan: the driver %s%s\n", driver_dir, name);
     } else {
+        if (panfrost_driver && !(direct_env && direct_env[0] == '0') &&
+            driver_dir && driver_dir[0] && try_open_direct_icd(driver_dir, name)) {
+            return;
+        }
         fprintf(stderr, "libidroid_vulkan: no driver %s%s: the system's\n",
                 driver_dir ? driver_dir : "", name);
         loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     }
     if (loader) target = (GetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
+}
+
+static bool has_extension_name(const char* const* list, uint32_t count, const char* name) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (list[i] && strcmp(list[i], name) == 0) return true;
+    }
+    return false;
+}
+
+/* Android 15 libvulkan.so gates resolving vkImportFenceFdKHR (vtbl+0x738) during vkCreateDevice on
+ * VK_KHR_external_fence_fd being listed in VkDeviceCreateInfo::ppEnabledExtensionNames, yet
+ * vkAcquireNextImageKHR(fence) calls it whenever VK_KHR_swapchain is used. Append the missing WSI
+ * sync extensions if the physical device supports them. */
+static int32_t shim_create_device(void* phys, const DeviceCreateInfo* create_info,
+                                  const void* allocator, void* device_out) {
+    CreateDevice real = __atomic_load_n(&real_create_device, __ATOMIC_ACQUIRE);
+    if (!real) return kVkErrorUnknown;
+    if (direct_icd || !create_info || !create_info->ppEnabledExtensionNames ||
+        !has_extension_name(create_info->ppEnabledExtensionNames,
+                            create_info->enabledExtensionCount, "VK_KHR_swapchain")) {
+        return real(phys, create_info, allocator, device_out);
+    }
+
+    static const char* const wsi_sync_exts[] = {
+        "VK_KHR_external_fence_fd",
+        "VK_KHR_external_semaphore_fd",
+        "VK_KHR_bind_memory2",
+    };
+    const char* to_add[3] = {NULL, NULL, NULL};
+    uint32_t missing_count = 0;
+    for (size_t i = 0; i < sizeof(wsi_sync_exts) / sizeof(wsi_sync_exts[0]); ++i) {
+        if (!has_extension_name(create_info->ppEnabledExtensionNames,
+                                create_info->enabledExtensionCount, wsi_sync_exts[i])) {
+            to_add[missing_count++] = wsi_sync_exts[i];
+        }
+    }
+    if (missing_count == 0) return real(phys, create_info, allocator, device_out);
+
+    EnumerateDeviceExtensionProperties enum_exts =
+        __atomic_load_n(&real_enum_exts_for_create, __ATOMIC_ACQUIRE);
+    if (!enum_exts) return real(phys, create_info, allocator, device_out);
+
+    uint32_t total = 0;
+    if (enum_exts(phys, NULL, &total, NULL) < 0 || total == 0) {
+        return real(phys, create_info, allocator, device_out);
+    }
+    ExtensionProperties* avail = (ExtensionProperties*)malloc((size_t)total * sizeof(*avail));
+    if (!avail) return kVkErrorOutOfHostMemory;
+    if (enum_exts(phys, NULL, &total, avail) < 0) {
+        free(avail);
+        return real(phys, create_info, allocator, device_out);
+    }
+
+    const char* supported_add[3] = {NULL, NULL, NULL};
+    uint32_t add_count = 0;
+    for (uint32_t i = 0; i < missing_count; ++i) {
+        for (uint32_t j = 0; j < total; ++j) {
+            if (strcmp(avail[j].extensionName, to_add[i]) == 0) {
+                supported_add[add_count++] = to_add[i];
+                break;
+            }
+        }
+    }
+    free(avail);
+    if (add_count == 0) return real(phys, create_info, allocator, device_out);
+
+    uint32_t orig_count = create_info->enabledExtensionCount;
+    const char** exts = (const char**)malloc(((size_t)orig_count + add_count) * sizeof(*exts));
+    if (!exts) return kVkErrorOutOfHostMemory;
+    for (uint32_t i = 0; i < orig_count; ++i) exts[i] = create_info->ppEnabledExtensionNames[i];
+    for (uint32_t i = 0; i < add_count; ++i) exts[orig_count + i] = supported_add[i];
+
+    DeviceCreateInfo modified = *create_info;
+    modified.enabledExtensionCount = orig_count + add_count;
+    modified.ppEnabledExtensionNames = exts;
+    fprintf(stderr, "libidroid_vulkan: added %u Android WSI sync extension(s) to vkCreateDevice\n",
+            add_count);
+    int32_t r = real(phys, &modified, allocator, device_out);
+    free(exts);
+    return r;
 }
 
 __attribute__((visibility("default"))) VoidFunction vkGetInstanceProcAddr(void* instance,
@@ -399,6 +512,18 @@ __attribute__((visibility("default"))) VoidFunction vkGetInstanceProcAddr(void* 
     if (name && strcmp(name, "vkGetInstanceProcAddr") == 0)
         return (VoidFunction)vkGetInstanceProcAddr;
     if (!target) return NULL;
+    if (!direct_icd && instance && name && strcmp(name, "vkCreateDevice") == 0) {
+        CreateDevice fn = (CreateDevice)target(instance, name);
+        if (fn) {
+            EnumerateDeviceExtensionProperties enum_fn =
+                (EnumerateDeviceExtensionProperties)target(instance,
+                                                           "vkEnumerateDeviceExtensionProperties");
+            if (enum_fn)
+                __atomic_store_n(&real_enum_exts_for_create, enum_fn, __ATOMIC_RELEASE);
+            __atomic_store_n(&real_create_device, fn, __ATOMIC_RELEASE);
+            return (VoidFunction)shim_create_device;
+        }
+    }
     if (direct_icd && instance && name &&
         strcmp(name, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0) {
         GetSurfaceFormatsKHR fn = (GetSurfaceFormatsKHR)target(instance, name);

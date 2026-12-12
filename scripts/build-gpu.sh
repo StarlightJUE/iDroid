@@ -29,7 +29,7 @@
 #           it), which LICENSES.txt carries in place of those this build collects.
 #   panvk   Mesa PanVK built for Android on mali_kbase (/dev/mali0), for MediaTek/ARM Mali GPUs
 #           whose vendor Vulkan driver is below the floor (e.g. Mali-G610 on r32p1): fetches the
-#           pinned panvk-kbase-v26.3.1 libvulkan_panfrost.so (verified by SHA-256), builds
+#           pinned panvk-kbase-v26.3.1-hidl4 libvulkan_panfrost.so (verified by SHA-256), builds
 #           libidroid_vulkan.so and libadrenotools' hooks into build/gpu/driver, and writes
 #           LICENSES.txt. PANVK=FILE takes a local libvulkan_panfrost.so (with optional
 #           PANVK_NOTICES=FILE). Can be combined with `driver` (`driver panvk`) to pack both.
@@ -220,7 +220,7 @@ write_driver_licenses() {
                 echo "== PanVK (libvulkan_panfrost.so), built elsewhere"
                 cat "$PANVK_NOTICES"; echo
             elif [ -f "$GPU_OUT/panvk/NOTICE.md" ]; then
-                echo "== Mesa PanVK for Android / mali_kbase (libvulkan_panfrost.so, panvk-kbase-v26.3.1)"
+                echo "== Mesa PanVK for Android / mali_kbase (libvulkan_panfrost.so, panvk-kbase-v26.3.1-hidl4)"
                 cat "$GPU_OUT/panvk/NOTICE.md"; echo
             else
                 echo "== Mesa PanVK for Android / mali_kbase (libvulkan_panfrost.so)"
@@ -250,10 +250,10 @@ build_driver() {
 
 build_panvk() {
     local D=$GPU_OUT/driver P=$GPU_OUT/panvk
-    local PANVK_TAG=panvk-kbase-v26.3.1
-    local PANVK_URL="https://github.com/zenithblue-oss/panvk-kbase-android/releases/download/$PANVK_TAG/libvulkan_panfrost-android-aarch64.so"
-    local PANVK_SHA256="62c2b3f98ca987d5ab50b6f01e2d2c1c5b3ee995fe93666aa5da9415f65c3348"
-    local PANVK_NOTICE_URL="https://raw.githubusercontent.com/zenithblue-oss/panvk-kbase-android/$PANVK_TAG/NOTICE.md"
+    local PANVK_TAG=panvk-kbase-v26.3.1-hidl4
+    local PANVK_URL="https://github.com/StarlightJUE/iDroid/releases/download/$PANVK_TAG/libvulkan_panfrost-android-aarch64.so"
+    local PANVK_SHA256="4b064fef0f03ad480cd9f1d660e8aa93c0774488e79fb152ef134455d93a5ad4"
+    local PANVK_NOTICE_URL="https://github.com/StarlightJUE/iDroid/releases/download/$PANVK_TAG/NOTICE.md"
     build_driver_loader
     mkdir -p "$P"
     if [ -n "${PANVK:-}" ]; then
