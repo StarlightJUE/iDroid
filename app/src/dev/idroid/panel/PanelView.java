@@ -343,7 +343,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /** Every touch iOS has of this view ends, cancelled where it last was; the side button held by one, too. */
-    private void cancelTouches() {
+    void cancelTouches() {
         if (link == null) return;
         long now = SystemClock.uptimeMillis() * 1000000L;  // the clock of a touch's own time
         for (int f = 0; f < MAX_FINGERS; f++) {

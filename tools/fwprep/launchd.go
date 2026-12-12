@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v8\n"
+const launchdPruneVersion = "p1-2-v10\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -208,9 +208,8 @@ var launchdDisabledLabels = []string{
 	"com.apple.DeviceConfigurationAgent",
 	"com.apple.appmanagedfeaturesd",
 
-	// Continuity / AirDrop / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
+	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
 	"com.apple.rapportd",
-	"com.apple.sharingd",
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
@@ -229,8 +228,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.networkserviceproxy",
 	"com.apple.symptomsd",
 	"com.apple.pfd",
-	"com.apple.donotdisturbd",
-	"com.apple.liveactivitiesd",
 	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 
@@ -276,6 +273,14 @@ var launchdDisabledLabels = []string{
 //	com.apple.mobile.lockdown: lockdownd keeps the device's name (DeviceName in its
 //	data_ark.plist); Settings' About > Name sets it over /var/run/lockdown.sock, the local
 //	socket launchd makes for it, and without it a new name is not kept.
+//	com.apple.sharingd: it also serves the share sheet's activity list (the Mach service
+//	com.apple.sharing.sharesheet). Without it every app's share sheet presents empty: its
+//	chrome is UIKit's, and the lookup of the service fails (issue #471).
+//	com.apple.donotdisturbd: Focus. Settings' Focus pane reads the modes from its
+//	com.apple.donotdisturb.service: without it the list is empty and no Focus can be set.
+//	com.apple.liveactivitiesd: Live Activities (ActivityKit). The Clock's timers and alarms
+//	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
+//	shows nothing, and an app's activity never shows on the Lock Screen.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -285,6 +290,9 @@ var launchdReenabledLabels = []string{
 	"com.apple.chronod",
 	"com.apple.locationd",
 	"com.apple.mobile.lockdown",
+	"com.apple.sharingd",
+	"com.apple.donotdisturbd",
+	"com.apple.liveactivitiesd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:

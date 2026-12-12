@@ -65,6 +65,10 @@ With the filter on, the screen froze shortly after the Home Screen appeared:
    process gets a pipeline or a library compiled, and nothing is drawn any more. Four cores stay
    busy until Android ends the app.
 
+One process's compiles no longer take all four threads (`gpu/patches/reims-vgpu`, "No process's
+compiles take the pool's last thread"): the others get their pipelines on the one that is left.
+The stuck compiles still keep up to three cores busy, so the filter stays off.
+
 To check for it, start the host with `REIMS_VGPU_LOG=warn,reims_vgpu::graphics::compile=debug`
 and look in `gpu-host.log` for compiles that begin and never end.
 
@@ -90,6 +94,11 @@ as the first system drivers had it; the system driver of recent firmware sets it
 builds of Turnip turn it on for the same reason). Which one a firmware has cannot be read from the
 app, so the app has Turnip leave its buffers uncompressed (`TU_DEBUG=noubwc`, run E2): no dots on
 any firmware, at some cost in bandwidth.
+
+On a Galaxy S23 (`SM-S911B`, Android 17 / One UI 9), turning UBWC back on with
+`FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1` caused UI components to flicker during screen
+transitions (App Library, Safari tab overview), while the default `TU_DEBUG=noubwc` rendered
+cleanly.
 
 Where the firmware's system driver is known to set the hint, `files/gpu-host.args` (which comes
 after the app's options) can turn compression back on with the hint, as run E3 did on the test

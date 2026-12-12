@@ -14,7 +14,9 @@
 // its data container, and a rebuild of LaunchServices' database asks installd what is
 // installed: it reports the bundles of its containers, ours too, and they are registered
 // as user apps. Apps encrypted by the App Store (FairPlay) are refused: nothing here can
-// decrypt them.
+// decrypt them. Unsigned arm64 Mach-O binaries in the bundle are given an ad-hoc code
+// signature (LC_CODE_SIGNATURE), because dyld refuses unsigned code even though ikernel
+// accepts any signature.
 //
 // It also tells the app when the Home Screen is up (SpringBoard has finished starting, its
 // Apple logo boot screen gone): it writes kHomeReady, which the app watches (HomeReady.java)
@@ -28,6 +30,8 @@
 #include <notify.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "adhoc_sign.h"
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
@@ -118,6 +122,26 @@ static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
   return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
 }
 
+// The signing identifier for a Mach-O at `path`: its parent bundle's CFBundleIdentifier if
+// an Info.plist sits beside it (cached per directory), otherwise the file's own name.
+static NSString* signingIdentifier(NSString* path, NSMutableDictionary<NSString*, id>* cache) {
+  NSString* dir = path.stringByDeletingLastPathComponent;
+  id cached = cache[dir];
+  if (cached) return [cached isKindOfClass:NSString.class] ? (NSString*)cached : path.lastPathComponent;
+  NSData* data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"Info.plist"]];
+  NSDictionary* info = data ? [NSPropertyListSerialization propertyListWithData:data
+                                                                        options:NSPropertyListImmutable
+                                                                         format:NULL
+                                                                          error:nil] : nil;
+  id bid = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleIdentifier"] : nil;
+  if ([bid isKindOfClass:NSString.class] && ((NSString*)bid).length > 0) {
+    cache[dir] = bid;
+    return (NSString*)bid;
+  }
+  cache[dir] = NSNull.null;
+  return path.lastPathComponent;
+}
+
 // Installs the entry (a directory with Payload/X.app). Returns why not, or nil when it did.
 static NSString* installEntry(NSString* entry, NSString** name) {
   NSFileManager* fm = NSFileManager.defaultManager;
@@ -144,8 +168,32 @@ static NSString* installEntry(NSString* entry, NSString** name) {
   NSString* problem = executableProblem([app stringByAppendingPathComponent:exe]);
   if (problem) return problem;
   // What the Android side wrote is rw for its owner only: as an install leaves it.
+  // dyld refuses unsigned Mach-O binaries even though ikernel accepts any signature, so
+  // unsigned arm64 binaries (e.g. --no-codesign builds) get an ad-hoc signature here.
   chmod(app.fileSystemRepresentation, 0755);
-  for (NSString* rel in [fm enumeratorAtPath:app]) chmod([app stringByAppendingPathComponent:rel].fileSystemRepresentation, 0755);
+  NSArray<NSString*>* entries = [[fm enumeratorAtPath:app] allObjects];
+  NSMutableDictionary<NSString*, id>* idCache = [NSMutableDictionary dictionary];
+  idCache[app] = bundleID;
+  unsigned signedCount = 0;
+  NSString* signError = nil;
+  for (NSString* rel in entries) {
+    @autoreleasepool {
+      NSString* full = [app stringByAppendingPathComponent:rel];
+      const char* cpath = full.fileSystemRepresentation;
+      chmod(cpath, 0755);
+      NSString* ident = signingIdentifier(full, idCache);
+      enum AdhocSignResult sr = adhoc_sign_file(cpath, ident.UTF8String);
+      if (sr == ADHOC_SIGN_SIGNED) {
+        ++signedCount;
+      } else if (sr == ADHOC_SIGN_ERROR) {
+        NSLog(@"%@: failed to ad-hoc sign %@", bundleID, rel);
+        signError = [NSString stringWithFormat:@"Could not ad-hoc sign %@.", rel];
+        break;
+      }
+    }
+  }
+  if (signError) return signError;
+  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u unsigned Mach-O binaries", bundleID, signedCount);
 
   NSError* err = nil;
   NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);

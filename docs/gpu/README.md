@@ -20,3 +20,7 @@ drivers). For build instructions, architecture overview, and test commands, see
   MediaTek Mali drivers (e.g. MT6895 / Mali-G610 `r32p1`) fail `metal2vulkan-runtime`'s floor,
   how `gpu-host --driver --driver-name libvulkan_panfrost.so` loads PanVK-kbase via
   libadrenotools, and the `PANVK_DEBUG=wsi_no_afbc` setting for presented buffers.
+- [Frame rate on PowerVR C-Series (Pixel 11 Pro, Tensor G6)](powervr.md) — measuring without
+  root, `gpu-host`'s performance hint session (83–93 frames a second on a Home Screen drag
+  without it, 100–109 with it), and the fewer bytes synced and copied in per frame (announced
+  host writes).

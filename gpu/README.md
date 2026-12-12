@@ -204,9 +204,19 @@ Things that make the numbers lie: a system just booted (busy for minutes); a war
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
 
-`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time;
+Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
+(`the display: N frames to the app`), and `adb shell input swipe` drags
+([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
+
+`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time,
+and each second's frames from the compositor's swap to the window's picture (the frame hint);
 `HOST_FLAGS=--trace` a line per command buffer; `kill -USR1` of the host dumps its rings
-and queues to its log.
+and queues to its log. In the line of calls, `asleep for completions` is no load and no
+stall by itself: the process's completion thread sleeps in that call (`4/0x107`) until a
+command buffer completes, so it takes about a second of every second at any frame rate.
+`--no-frame-hint` runs the host with no performance hint session
+(`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
+long: compare the two on a phone whose governor holds its CPUs slow.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
@@ -276,9 +286,15 @@ Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
 required floor (`robustImageAccess2`, `shaderClipDistance`,
 `shaderTessellationAndGeometryPointSize`, `multiViewport`,
 `vertexPipelineStoresAndAtomics`, `logicOp`, `dualSrcBlend`, and
-`shaderOutputViewportIndex`) and keeps `VK_EXT_external_memory_host` pointer imports
-restricted to `HOST_COHERENT` memory types so cross-process IOSurface transfers continue
-through `reims-vgpu`'s Vulkan-mapped copy fallback.
+`shaderOutputViewportIndex`) and allows `VK_EXT_external_memory_host` pointer imports
+to fall back to non-coherent `HOST_VISIBLE` memory types (preferring `HOST_CACHED`) on
+`aarch64` Android with `VK_DRIVER_ID_ARM_PROPRIETARY` when `Shared` coherence is active
+and `vkMapMemory` maps the imported pages in-place at the caller's pointer (leveraging
+ARMv8/v9 PIPT data caches so `Coherence` flush/invalidate covers cross-process `memfd`
+aliases). `gpu/patches/reims-vgpu` extends `EscapedCopies` `use_heap` declarations to
+direct non-coherent imports so escaped GPU-address-only accesses receive submission flush
+and completion invalidate without CPU copy-in. All other platforms and drivers keep the
+`HOST_COHERENT`-only requirement and copy fallback.
 
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility

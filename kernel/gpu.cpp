@@ -743,9 +743,9 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
 
-bool present_surface(uint32_t surface, bool* copied) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface}, &out) == 0;
+  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }

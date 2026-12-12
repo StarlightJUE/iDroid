@@ -47,6 +47,7 @@ inline constexpr int32_t kProcessGroup = 1;
 // The task index of a live process (-1: none or exited).
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
+int32_t guest_pid_of(int32_t host_pid);  // -1: not a guest process
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
@@ -64,6 +65,8 @@ inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_N
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
 // process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
 int assume_identity(uint32_t uid, uint32_t gid);
+// Whether the calling thread acts as an identity it assumed (settid), not as its process.
+bool assumed_identity();
 // --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 extern const char* g_guest_env[16];

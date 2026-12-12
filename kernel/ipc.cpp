@@ -1248,6 +1248,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
         }
         uint32_t sz = static_cast<uint32_t>(d.size);
         memcpy(raw, &addr, 8);
+        raw[8] = d.copy == 1;  // deallocate: a virtual copy belongs to the receiver
         raw[9] = d.copy;
         raw[11] = d.type;
         memcpy(raw + 12, &sz, 4);

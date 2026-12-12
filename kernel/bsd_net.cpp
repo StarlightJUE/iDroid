@@ -24,6 +24,7 @@
 #include "gen/trap_names.inc"
 #include "kevent.h"
 #include "log.h"
+#include "torch.h"
 #include "memobj.h"
 #include "path.h"
 #include "trap.h"
@@ -209,8 +210,8 @@ struct Address {
 };
 
 int message_flags(uint32_t flags) {
-  return ((flags & 2) ? MSG_PEEK : 0) | ((flags & 0x40) ? MSG_WAITALL : 0) |
-         ((flags & 0x80) ? MSG_DONTWAIT : 0);
+  return ((flags & 0x1) ? MSG_OOB : 0) | ((flags & 2) ? MSG_PEEK : 0) |
+         ((flags & 0x40) ? MSG_WAITALL : 0) | ((flags & 0x80) ? MSG_DONTWAIT : 0);
 }
 
 // Control messages: Darwin's header is 32-bit length, level, type (data at 12, each
@@ -242,6 +243,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     for (uint32_t i = 0; i < count; ++i) {
       int fd;
       memcpy(&fd, p + at + kDarwinCmsgHeader + 4 * i, 4);
+      if (torch::is_writable_fd(fd)) return d::EPERM_;
       fds.push_back(fd);
     }
     at += darwin_cmsg_align(clen);
@@ -933,6 +935,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_sendto: case B_sendto_nocancel: {
+      if (torch::is_inherited_writable(fd)) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
       bool dgram = !e && local_dgram(fd);
@@ -941,9 +947,15 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                                                    a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0));
       return true;
     }
-    case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
-      *out = socket_message(fd, a[1], message_flags(a[2]), n == B_recvmsg || n == B_recvmsg_nocancel);
+    case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {
+      const bool recv = n == B_recvmsg || n == B_recvmsg_nocancel;
+      if (!recv && torch::is_inherited_writable(fd)) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      *out = socket_message(fd, a[1], message_flags(a[2]), recv);
       return true;
+    }
     case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
     case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;

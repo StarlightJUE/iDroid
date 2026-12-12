@@ -18,6 +18,37 @@ import java.util.Locale;
  * iOS if it is not running) and has it installed (Installer). Nothing of its own shows.
  */
 public final class InstallActivity extends Activity {
+    private static final int PICK_IPA = 0x4950;
+
+    static void pick(Activity source) {
+        // Providers disagree on the MIME type of an IPA. Check the name and contents as for shared files.
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*");
+        try {
+            source.startActivityForResult(pick, PICK_IPA);
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(source, R.string.ipa_no_picker, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    static void picked(Activity source, int request, int result, Intent data) {
+        if (request != PICK_IPA || result != RESULT_OK) return;
+        Uri uri = data == null ? null : data.getData();
+        if (uri == null || !"content".equals(uri.getScheme())) {
+            Toast.makeText(source, R.string.ipa_invalid_selection, Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent open = new Intent(source, InstallActivity.class)
+                .setAction(Intent.ACTION_VIEW).setData(uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            source.startActivity(open);
+        } catch (SecurityException e) {
+            Toast.makeText(source, R.string.ipa_invalid_selection, Toast.LENGTH_LONG).show();
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);

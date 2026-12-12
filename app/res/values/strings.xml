@@ -84,6 +84,9 @@
     <string name="firmware_waiting">The connection was lost. Trying again in %1$d s…</string>
     <string name="firmware_verifying">Checking the download…</string>
     <string name="firmware_paused">Paused</string>
+    <string name="firmware_cancel">Cancel the download</string>
+    <string name="firmware_cancel_detail">The %1$s downloaded so far will be deleted, and the download will start over from the beginning.</string>
+    <string name="firmware_cancel_confirm">Delete</string>
     <string name="firmware_error">The download failed: %1$s</string>
     <string name="firmware_no_space">Not enough free storage</string>
     <string name="firmware_downloaded">The firmware is downloaded and checked.</string>
@@ -113,6 +116,10 @@
     <string name="notification_channel">Firmware download</string>
     <string name="notification_title">Downloading the iOS firmware</string>
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
+    <string name="ipa_pick">Install IPA</string>
+    <string name="ipa_pick_detail">Choose a local .ipa file to install in iOS</string>
+    <string name="ipa_no_picker">No file picker available.</string>
+    <string name="ipa_invalid_selection">Cannot read the selection. Choose a local IPA file.</string>
     <string name="ipa_target">Install in iOS</string>
     <string name="ipa_not_ipa">Not an IPA file: %1$s</string>
     <string name="ipa_not_zip">%1$s is not an IPA file (not a ZIP archive).</string>
@@ -136,6 +143,9 @@
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>
     <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>
+    <string name="settings_pip">Picture-in-picture</string>
+    <string name="settings_pip_on">On: show the iPhone in a small window when you go Home on Android</string>
+    <string name="settings_pip_off">Off: send the iPhone to the background when you go Home on Android</string>
     <string name="settings_watch_charger">Watch on its charger</string>
     <string name="settings_watch_charger_on">On: it charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">Off: on the wrist, running on its battery</string>

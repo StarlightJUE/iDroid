@@ -436,3 +436,38 @@ func TestLocationdIsThePhonesAlone(t *testing.T) {
 		}
 	}
 }
+
+// sharingd is not disabled: it serves the share sheet's activity list, and an old root that
+// has it disabled gets it back.
+func TestSharingdServesTheShareSheet(t *testing.T) {
+	for _, l := range launchdDisabledLabels {
+		if l == "com.apple.sharingd" {
+			t.Fatal("sharingd is in launchdDisabledLabels")
+		}
+	}
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{"com.apple.sharingd": true}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, off := disabled["com.apple.sharingd"]; off {
+		t.Error("sharingd still disabled on a root that had it so")
+	}
+}

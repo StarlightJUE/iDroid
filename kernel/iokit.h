@@ -29,4 +29,7 @@ void init();
 // In a fork's child: the display's swaps are shown by a thread of the parent's.
 void reset_after_fork();
 
+// Allocate the built-in display state once, before the first guest fork.
+void init_panel_power();
+
 }  // namespace idroid::iokit

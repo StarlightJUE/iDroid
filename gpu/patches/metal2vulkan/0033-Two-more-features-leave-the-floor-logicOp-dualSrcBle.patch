@@ -1,30 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Starlight <157484541+StarlightJUE@users.noreply.github.com>
-Date: Fri, 11 Dec 2026 23:45:43 +0800
-Subject: [PATCH] Three more features leave the floor: logicOp, dualSrcBlend,
- shaderOutputViewportIndex
+Date: Sat, 12 Dec 2026 13:04:15 +0800
+Subject: [PATCH] Two more features leave the floor: logicOp, dualSrcBlend
 
 ---
- crates/metal2vulkan-runtime/README.md         |  35 ++++-
- crates/metal2vulkan-runtime/src/floor.rs      |  35 +++--
- .../metal2vulkan-runtime/src/tests/floor.rs   | 148 +++++++++++++++---
- .../profiles/runtime-floor.json               |   5 +-
- 4 files changed, 179 insertions(+), 44 deletions(-)
+ crates/metal2vulkan-runtime/README.md         |  22 ++-
+ crates/metal2vulkan-runtime/src/floor.rs      |  23 ++--
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 125 +++++++++++++++---
+ .../profiles/runtime-floor.json               |   2 -
+ .../platform/enables/opened_chains.txt        |   4 +-
+ 5 files changed, 143 insertions(+), 33 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 6717e6313b7dc7ce237a38081e0a6cfa1a68c059..71a6cce2e2942eed02766de86d43933ee4fd21e4 100644
+index 1960bd96d7e6f53d9fe49dcf49e83ba257dc1339..14e6c666443213397a0e46a69d69ac3277ffea54 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -5976,7 +5976,7 @@ cache is answered compile-required on both.
-   `setScissorRects:count:`, 1 to 16 each, recorded with their count (`vkCmdSetViewportWithCount`,
-   `vkCmdSetScissorWithCount`, so no pipeline is made for a count). A vertex function's
-   `[[viewport_array_index]]` selects a viewport per primitive: the translator stores it to
--  `ViewportIndex` (Floor: `multiViewport`, `shaderOutputViewportIndex`), 0 for an index at or past
-+  `ViewportIndex` (Multiple viewports: `multiViewport`; Viewport index: `shaderOutputViewportIndex`), 0 for an index at or past
-   the encoder's count, which a draw pushes, as Metal draws it through viewport 0. A draw of any
-   other function draws through viewport 0. Vulkan takes as many scissors as viewports: each
-   viewport's is the rectangle of its index, the one rectangle where one is set, and none past
-@@ -7209,7 +7209,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+@@ -7222,7 +7222,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
  | `robustImageAccess` | `VkPhysicalDeviceVulkan13Features` | an image write or atomic out of range dropped and a read out of range zero, with no guard in the shader |
  | `independentBlend` | `VkPhysicalDeviceFeatures` | each color attachment of a render pipeline blended by its own state, as Metal's are |
  | `fragmentStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a fragment function's writes and atomics on device memory |
@@ -32,17 +23,15 @@ index 6717e6313b7dc7ce237a38081e0a6cfa1a68c059..71a6cce2e2942eed02766de86d43933e
  | `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | a line drawn by Metal's rule, the pixels whose diamond it exits (`VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`), where Vulkan's default rule is the device's own: the rectangle of the line's width on a device whose `strictLines` is set (lavapipe, NVIDIA's driver); Vulkan 1.4 requires it |
  | `fullDrawIndexUint32` | `VkPhysicalDeviceFeatures` | an indexed draw's 32-bit indices past `2^24 - 1`; Vulkan 1.4 and Roadmap 2022 require it |
  | `imageCubeArray` | `VkPhysicalDeviceFeatures` | a cube array texture and a view as one, a cube array image view; Vulkan 1.4 and Roadmap 2022 require it |
-@@ -7218,9 +7217,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
- | `depthClamp` | `VkPhysicalDeviceFeatures` | the depth clip mode `Clamp` (`set_depth_clip_mode`), a pipeline's depth clamp, the device's own; Vulkan 1.4 and Roadmap 2022 require it |
+@@ -7232,7 +7231,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
  | `tessellationShader` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's patches, drawn through the device's tessellator |
  | `shaderOutputLayer` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[render_target_array_index]]`, stored to `Layer` in every pass; every venue's driver reports it (RADV on the 780M, the RX 550 and the RX 7900 XTX, NVIDIA's on the RTX 3090 and RTX 2080, lavapipe, KosmicKrisp on the M3 Max, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
--| `shaderOutputViewportIndex` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[viewport_array_index]]`, stored to `ViewportIndex`; every venue's driver reports it |
  | `largePoints` | `VkPhysicalDeviceFeatures` | a draw of points at the `[[point_size]]` its vertex function writes, up to the device's `pointSizeRange`; without it a device draws only points of size 1.0; Vulkan 1.4 and Roadmap 2022 require it |
 -| `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) as the blend's second source (`Source1Color`, `Source1Alpha` and their complements) |
  | `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
  | `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; Roadmap 2022 requires it, and every venue's device profile reports it |
  | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
-@@ -7357,6 +7354,36 @@ creation enables it; elsewhere the translator refuses the function at creation
+@@ -7382,6 +7380,26 @@ creation enables it; elsewhere the translator refuses the function at creation
  |---|---|---|
  | `vertexPipelineStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a vertex or post-tessellation vertex function's writes and atomics on device memory |
  
@@ -50,7 +39,7 @@ index 6717e6313b7dc7ce237a38081e0a6cfa1a68c059..71a6cce2e2942eed02766de86d43933e
 +
 +A render pipeline's logic operation (private render state) has one form, Vulkan's `logicOp`. Where
 +the device reports the feature below, device creation enables it; elsewhere the translator refuses
-+the state at creation (`PrivateRenderState(LogicOperation)` naming `LogicOp`).
++the state at creation.
 +
 +| Logic-operation feature | Structure | Used for |
 +|---|---|---|
@@ -58,32 +47,22 @@ index 6717e6313b7dc7ce237a38081e0a6cfa1a68c059..71a6cce2e2942eed02766de86d43933e
 +
 +### Dual-source blending
 +
-+A fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) has one
-+form, Vulkan's `dualSrcBlend`. Where the device reports the feature below, device creation enables
-+it; elsewhere the translator refuses the pipeline at creation (`DualSourceBlending` naming `DualSrcBlend`).
++A fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) blended
++with its first has one form, Vulkan's `dualSrcBlend`. Where the device reports the feature below,
++device creation enables it; elsewhere the translator refuses dual-source blending at creation.
 +
 +| Dual-source-blend feature | Structure | Used for |
 +|---|---|---|
-+| `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) |
-+
-+### Viewport index
-+
-+A vertex function's `[[viewport_array_index]]` has one form, its `ViewportIndex` output. Where the
-+device reports the feature below, device creation enables it, and the translator builds the
-+function; elsewhere it refuses the state at creation (`ShaderOutputViewportIndex`).
-+
-+| Viewport-index feature | Structure | Used for |
-+|---|---|---|
-+| `shaderOutputViewportIndex` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[viewport_array_index]]`, stored to `ViewportIndex` |
++| `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`Source1Color`, `Source1Alpha`) |
 +
  ### Quad control
  
  A fragment function whose group operations read, combine or count other lanes has one form: its
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 07c04c5b7f4ff35115146cf667d2578f5cbe509e..2088ed6ddfcd036107adcbb7adeab16c259789f7 100644
+index e580a22221096ae4f5717493d1f17a28e26dbdcb..1e5e85ca869aaac319c5aeda94d3a517a84ba665 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -667,11 +667,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+@@ -672,11 +672,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
      // whose `strictLines` is set (lavapipe, NVIDIA's driver). Vulkan 1.4 requires it of every
      // device.
      feature!(line_rasterization.bresenham_lines => BresenhamLines),
@@ -95,15 +74,7 @@ index 07c04c5b7f4ff35115146cf667d2578f5cbe509e..2088ed6ddfcd036107adcbb7adeab16c
      // An indexed draw's 32-bit indices past `2^24 - 1`, which Metal draws. Vulkan 1.4 and
      // Roadmap 2022 require it of every device.
      feature!(core.full_draw_index_uint32 => FullDrawIndexUint32),
-@@ -697,18 +692,10 @@ pub(crate) const REQUIRED: &[Feature] = &[
-     // output (written 0 for an index at or past the pass's length), in every pass. Every venue's
-     // driver reports it.
-     feature!(vulkan12.shader_output_layer => ShaderOutputLayer),
--    // A vertex function's `[[viewport_array_index]]`: one form, its `ViewportIndex` output
--    // (written 0 for an index at or past the encoder's viewport count). Every venue's driver
--    // reports it.
--    feature!(vulkan12.shader_output_viewport_index => ShaderOutputViewportIndex),
-     // A point drawn at the size its vertex function writes, up to the device's `pointSizeRange`:
+@@ -707,10 +702,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
      // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
      // of every device.
      feature!(core.large_points),
@@ -114,7 +85,7 @@ index 07c04c5b7f4ff35115146cf667d2578f5cbe509e..2088ed6ddfcd036107adcbb7adeab16c
      // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
      // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
      feature!(core.sample_rate_shading => SampleRateShading),
-@@ -881,6 +868,22 @@ pub(crate) const MULTI_VIEWPORTS: &[Feature] = &[feature!(core.multi_viewport =>
+@@ -893,6 +884,16 @@ pub(crate) const VIEWPORT_INDEX: &[Feature] =
  pub(crate) const VERTEX_STORES: &[Feature] =
      &[feature!(core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics)];
  
@@ -128,40 +99,32 @@ index 07c04c5b7f4ff35115146cf667d2578f5cbe509e..2088ed6ddfcd036107adcbb7adeab16c
 +/// refuses on a device without it (`Feature::DualSourceBlending`). No answer chooses a second form.
 +pub(crate) const DUAL_SRC_BLEND: &[Feature] = &[feature!(core.dual_src_blend => DualSrcBlend)];
 +
-+/// The feature device creation enables where the device reports it, for a vertex function's
-+/// `[[viewport_array_index]]` stored to `ViewportIndex`, which the translator refuses on a device
-+/// without it (`Feature::ShaderOutputViewportIndex`). No answer chooses a second form.
-+pub(crate) const VIEWPORT_INDEX: &[Feature] =
-+    &[feature!(vulkan12.shader_output_viewport_index => ShaderOutputViewportIndex)];
-+
  /// The feature of `VK_KHR_shader_quad_control` (one of [`OPTIONAL_EXTENSIONS`]), which device
  /// creation enables where the device lists the extension and reports it: a fragment function whose
  /// group operations read, combine or count other lanes runs its quads whole
-@@ -1008,6 +1011,9 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
-     TESS_POINT_SIZES,
+@@ -1025,6 +1026,8 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
      MULTI_VIEWPORTS,
+     VIEWPORT_INDEX,
      VERTEX_STORES,
 +    LOGIC_OP,
 +    DUAL_SRC_BLEND,
-+    VIEWPORT_INDEX,
      QUAD_CONTROL,
      PIXEL_INTERLOCK,
      BARYCENTRICS,
-@@ -1657,6 +1663,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
-         .chain(TESS_POINT_SIZES)
+@@ -1694,6 +1697,8 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
          .chain(MULTI_VIEWPORTS)
+         .chain(VIEWPORT_INDEX)
          .chain(VERTEX_STORES)
 +        .chain(LOGIC_OP)
 +        .chain(DUAL_SRC_BLEND)
-+        .chain(VIEWPORT_INDEX)
          .chain(QUAD_CONTROL)
          .chain(PIXEL_INTERLOCK)
      {
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd492c4f5f63 100644
+index 8433dbea818ce6c6538471887a989826af7b5b7f..3e47dd2afbcef7de803730ef505e5a8738f9eb62 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
-@@ -8,12 +8,13 @@ use crate::floor::{
+@@ -8,13 +8,13 @@ use crate::floor::{
      choose, decide, flag_names, limits, vulkan_name, BelowFloor, Features, IndirectCommandLimits,
      MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS,
      BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
@@ -171,6 +134,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
 -    OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
 -    PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY,
 -    STEP_RATES, TESS_POINT_SIZES, TIMESTAMP_BITS, TIME_DOMAINS, VERSION, VERTEX_STORES,
+-    VIEWPORT_INDEX,
 +    CALIBRATION_EXTENSIONS, CLIP_DISTANCES, DEVICE_EXTENSIONS, DUAL_SRC_BLEND,
 +    EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
 +    LINEAR_ATTACHMENTS, LOGIC_OP, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS, OPTIONAL,
@@ -181,7 +145,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
  };
  use ash::vk;
  use std::collections::BTreeSet;
-@@ -83,7 +84,6 @@ pub(super) fn at_the_floor() -> Queried {
+@@ -84,7 +84,6 @@ pub(super) fn at_the_floor() -> Queried {
      features.core.shader_storage_image_extended_formats = vk::TRUE;
      features.vulkan12.sampler_mirror_clamp_to_edge = vk::TRUE;
      features.core.shader_image_gather_extended = vk::TRUE;
@@ -189,14 +153,6 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
      features.core.full_draw_index_uint32 = vk::TRUE;
      features.core.image_cube_array = vk::TRUE;
      features.core.depth_bias_clamp = vk::TRUE;
-@@ -91,7 +91,6 @@ pub(super) fn at_the_floor() -> Queried {
-     features.core.depth_clamp = vk::TRUE;
-     features.core.large_points = vk::TRUE;
-     features.vulkan12.shader_output_layer = vk::TRUE;
--    features.vulkan12.shader_output_viewport_index = vk::TRUE;
-     features.core.shader_int16 = vk::TRUE;
-     features.vulkan12.shader_int8 = vk::TRUE;
-     features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
 @@ -106,7 +105,6 @@ pub(super) fn at_the_floor() -> Queried {
      features.core.independent_blend = vk::TRUE;
      features.core.fragment_stores_and_atomics = vk::TRUE;
@@ -205,7 +161,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
      features.core.sample_rate_shading = vk::TRUE;
      features.core.occlusion_query_precise = vk::TRUE;
      features.vulkan11.multiview = vk::TRUE;
-@@ -376,7 +374,7 @@ fn the_translator_sees_only_what_device_creation_enables() {
+@@ -380,7 +378,7 @@ fn the_translator_sees_only_what_device_creation_enables() {
          .features
          .contains(&VkFeature::FragmentStoresAndAtomics));
      assert!(enables.features.contains(&VkFeature::TessellationShader));
@@ -214,23 +170,16 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
      assert!(!enables
          .features
          .contains(&VkFeature::VertexPipelineStoresAndAtomics));
-@@ -446,6 +444,9 @@ fn a_device_at_the_floor_is_above_it() {
-         .chain(TESS_POINT_SIZES)
+@@ -451,6 +449,8 @@ fn a_device_at_the_floor_is_above_it() {
          .chain(MULTI_VIEWPORTS)
+         .chain(VIEWPORT_INDEX)
          .chain(VERTEX_STORES)
 +        .chain(LOGIC_OP)
 +        .chain(DUAL_SRC_BLEND)
-+        .chain(VIEWPORT_INDEX)
          .chain(QUAD_CONTROL)
          .chain(PIXEL_INTERLOCK)
          .chain(BARYCENTRICS)
-@@ -454,13 +455,11 @@ fn a_device_at_the_floor_is_above_it() {
-     }
-     assert_eq!(enabled.core.geometry_shader, vk::FALSE);
-     assert_eq!(enabled.vulkan11.storage_input_output16, vk::FALSE);
--    assert_eq!(enabled.vulkan12.shader_output_viewport_index, vk::TRUE);
-     assert_eq!(enabled.vulkan12.shader_output_layer, vk::TRUE);
-     assert_eq!(enabled.vulkan13.robust_image_access, vk::TRUE);
+@@ -464,7 +464,6 @@ fn a_device_at_the_floor_is_above_it() {
      assert_eq!(enabled.core.independent_blend, vk::TRUE);
      assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
      assert_eq!(enabled.core.tessellation_shader, vk::TRUE);
@@ -238,16 +187,16 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
      assert_eq!(enabled.core.occlusion_query_precise, vk::TRUE);
      assert_eq!(enabled.vulkan11.multiview, vk::TRUE);
      assert_eq!(enabled.vulkan11.shader_draw_parameters, vk::TRUE);
-@@ -522,7 +521,7 @@ fn each_missing_feature_is_named() {
+@@ -531,7 +530,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
      const CORE: &str = "VkPhysicalDeviceFeatures";
-     const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
      type Clear = fn(&mut Features);
--    let cases: [(Clear, Missing); 62] = [
-+    let cases: [(Clear, Missing); 59] = [
+-    let cases: [(Clear, Missing); 60] = [
++    let cases: [(Clear, Missing); 58] = [
          (
              |f| f.vulkan12.buffer_device_address = vk::FALSE,
              feature(V12, "bufferDeviceAddress"),
-@@ -683,10 +682,6 @@ fn each_missing_feature_is_named() {
+@@ -692,10 +691,6 @@ fn each_missing_feature_is_named() {
              |f| f.core.tessellation_shader = vk::FALSE,
              feature(CORE, "tessellationShader"),
          ),
@@ -258,7 +207,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
          (
              |f| f.core.sample_rate_shading = vk::FALSE,
              feature(CORE, "sampleRateShading"),
-@@ -755,7 +750,6 @@ fn each_missing_feature_is_named() {
+@@ -760,7 +755,6 @@ fn each_missing_feature_is_named() {
              |f| f.core.shader_image_gather_extended = vk::FALSE,
              feature(CORE, "shaderImageGatherExtended"),
          ),
@@ -266,46 +215,16 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
          (
              |f| f.core.full_draw_index_uint32 = vk::FALSE,
              feature(CORE, "fullDrawIndexUint32"),
-@@ -780,10 +774,6 @@ fn each_missing_feature_is_named() {
-             |f| f.vulkan12.shader_output_layer = vk::FALSE,
-             feature(V12, "shaderOutputLayer"),
-         ),
--        (
--            |f| f.vulkan12.shader_output_viewport_index = vk::FALSE,
--            feature(V12, "shaderOutputViewportIndex"),
--        ),
-         (
-             |f| f.core.large_points = vk::FALSE,
-             feature(CORE, "largePoints"),
-@@ -2252,6 +2242,18 @@ fn the_readme_states_the_floor() {
-             ["Vertex-store feature", "Structure", "Used for"],
-             VERTEX_STORES,
-         ),
-+        (
-+            ["Logic-operation feature", "Structure", "Used for"],
-+            LOGIC_OP,
-+        ),
-+        (
-+            ["Dual-source-blend feature", "Structure", "Used for"],
-+            DUAL_SRC_BLEND,
-+        ),
-+        (
-+            ["Viewport-index feature", "Structure", "Used for"],
-+            VIEWPORT_INDEX,
-+        ),
-         (
-             ["Quad-control feature", "Structure", "Used for"],
-             QUAD_CONTROL,
-@@ -2724,7 +2726,7 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
+@@ -2771,7 +2765,7 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
      use metal2vulkan::device::VkFeature;
  
      type Set = fn(&mut Features);
--    let cases: [(Set, &[crate::floor::Feature], VkFeature); 4] = [
+-    let cases: [(Set, &[crate::floor::Feature], VkFeature); 5] = [
 +    let cases: [(Set, &[crate::floor::Feature], VkFeature); 7] = [
          (
              |f| f.core.shader_clip_distance = vk::TRUE,
              CLIP_DISTANCES,
-@@ -2745,6 +2747,21 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
+@@ -2797,6 +2791,16 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
              VERTEX_STORES,
              VkFeature::VertexPipelineStoresAndAtomics,
          ),
@@ -319,17 +238,12 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
 +            DUAL_SRC_BLEND,
 +            VkFeature::DualSrcBlend,
 +        ),
-+        (
-+            |f| f.vulkan12.shader_output_viewport_index = vk::TRUE,
-+            VIEWPORT_INDEX,
-+            VkFeature::ShaderOutputViewportIndex,
-+        ),
      ];
      for (set, table, vk_feature) in cases {
          let bare = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
-@@ -2795,3 +2812,88 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
-         vk::TRUE
-     );
+@@ -2881,3 +2885,88 @@ fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration
+     let no_loop = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(!no_loop.tile_image_color_read);
  }
 +
 +#[test]
@@ -417,10 +331,10 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..5ed85b9cbd8572f53837cb571013bd49
 +    assert_eq!(below.missing, vec![Missing::Version(device.version)]);
 +}
 diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
-index b4afd9d3fdad82abccdfdfd92dff45ebd03fc8a5..52b45d79dcdc604b52141c6b8b9c0670459c7ec7 100644
+index f1a0a9023f7ea2eeb5d840bb0d535ebce0304f29..19e13fca6487175ae585f5cf0ed49b602e13b17b 100644
 --- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
 +++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
-@@ -1134,7 +1134,6 @@
+@@ -1133,7 +1133,6 @@
            "shaderInt16": true,
            "independentBlend": true,
            "fragmentStoresAndAtomics": true,
@@ -428,7 +342,7 @@ index b4afd9d3fdad82abccdfdfd92dff45ebd03fc8a5..52b45d79dcdc604b52141c6b8b9c0670
            "fullDrawIndexUint32": true,
            "imageCubeArray": true,
            "depthBiasClamp": true,
-@@ -1142,7 +1141,6 @@
+@@ -1141,7 +1140,6 @@
            "depthClamp": true,
            "tessellationShader": true,
            "largePoints": true,
@@ -436,13 +350,15 @@ index b4afd9d3fdad82abccdfdfd92dff45ebd03fc8a5..52b45d79dcdc604b52141c6b8b9c0670
            "sampleRateShading": true,
            "occlusionQueryPrecise": true
          },
-@@ -1176,8 +1174,7 @@
-           "shaderSubgroupExtendedTypes": true,
-           "timelineSemaphore": true,
-           "hostQueryReset": true,
--          "shaderOutputLayer": true,
--          "shaderOutputViewportIndex": true
-+          "shaderOutputLayer": true
-         },
-         "VkPhysicalDeviceVulkan13Features": {
-           "subgroupSizeControl": true,
+diff --git a/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt b/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
+index 9d42d3cb4f26294d94fd5a1b8c691e3f7e14fe0d..2e0b7cab787cf2d37baea2305c1dc83d82aa92a3 100644
+--- a/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
++++ b/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
+@@ -26,5 +26,5 @@ nvidia-rtx50-linux device 3e60daa1ade446f3c04750a0930210e119a4a0985ceb037d97d129
+ nvidia-rtx50-linux restricted a367f5d78d692ee7066e5f78f0879e5d092c6fc67b9503c20c444e55331d67e0 members=83 extensions=12
+ nvidia-rtx5080-laptop device 3e60daa1ade446f3c04750a0930210e119a4a0985ceb037d97d129d229c13a5a members=85 extensions=24
+ nvidia-rtx5080-laptop restricted a367f5d78d692ee7066e5f78f0879e5d092c6fc67b9503c20c444e55331d67e0 members=83 extensions=12
+-runtime-floor device 1048e0b46d2961812dd6934c2a1cc45dd88d238065b82a88011134d4b331f55a members=47 extensions=1
+-runtime-floor restricted d254991aebe634725830d7c04a120df53f6331833134af50b76561887c20580f members=55 extensions=1
++runtime-floor device 93d31afb0e6129a01300717cf2165d2b33221233c113c37db20c5c339ca0cc58 members=45 extensions=1
++runtime-floor restricted f6b925e4fa8dcc91227531a2957b62c5d8754e7cee7244724c4e4c15972495a2 members=53 extensions=1
