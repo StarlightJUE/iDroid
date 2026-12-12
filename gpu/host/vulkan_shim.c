@@ -19,12 +19,19 @@
 //   libadrenotools so the system loader presents over the driver's VK_ANDROID_native_buffer.
 // For PanVK (`panfrost`), it also wraps `vkGetDeviceProcAddr` / `vkWaitSemaphores`
 // (`vkWaitSemaphoresKHR`) so `VK_SEMAPHORE_WAIT_ANY_BIT` waits use short exponential-backoff
-// `nanosleep` polling instead of PanVK kbase's tight `sched_yield()` loop, and masks
+// `nanosleep` polling instead of PanVK kbase's tight `sched_yield()` loop, masks
 // `VkPhysicalDeviceRobustness2FeaturesEXT::nullDescriptor` to `VK_FALSE` in
 // `vkGetPhysicalDeviceFeatures2` / `vkGetPhysicalDeviceFeatures2KHR` (unless
 // `IDROID_PANVK_NULL_DESCRIPTOR=1`) so `metal2vulkan-runtime` uses its guarded `null_fallback`
 // descriptors instead of PanVK Valhall `v10` null descriptors that fault at VA
-// `0x0000000010000000` (`Group 1 CS_FAULT 0x5b`), while keeping `robustImageAccess2` enabled.
+// `0x0000000010000000` (`Group 1 CS_FAULT 0x5b`), while keeping `robustImageAccess2` enabled,
+// and filters `vkEnumerateDeviceExtensionProperties` to hide:
+// - `VK_EXT_shader_tile_image` (unless `IDROID_PANVK_TILE_IMAGE=1`), whose
+//   `OpColorAttachmentReadEXT` on PanVK Valhall `v10` corrupts color channels and stalls UI; and
+// - `VK_EXT_attachment_feedback_loop_layout` / `VK_EXT_attachment_feedback_loop_dynamic_state`
+//   (unless `IDROID_PANVK_FEEDBACK_LOOP=1`), so without tile image `metal2vulkan-runtime` uses
+//   `VkRenderPass` `subpassLoad` + `VK_EXT_rasterization_order_attachment_access` on-chip tile
+//   memory instead of feedback-loop global barriers and DRAM tile flushes/reloads.
 // Where custom loading fails, it falls back to the system's libvulkan.so.
 #define _POSIX_C_SOURCE 200809L
 
@@ -49,6 +56,11 @@ typedef struct {
     uint32_t format;
     uint32_t color_space;
 } SurfaceFormat;
+
+typedef struct {
+    char extensionName[256];
+    uint32_t specVersion;
+} ExtensionProperties;
 
 typedef struct {
     int32_t sType;
@@ -79,6 +91,8 @@ typedef struct {
 
 typedef int32_t (*GetSurfaceFormatsKHR)(void* phys, uint64_t surface, uint32_t* count,
                                         SurfaceFormat* formats);
+typedef int32_t (*EnumerateDeviceExtensionProperties)(void* phys, const char* layer_name,
+                                                      uint32_t* count, ExtensionProperties* props);
 typedef int32_t (*WaitSemaphores)(void* device, const SemaphoreWaitInfo* info, uint64_t timeout);
 typedef void (*GetPhysicalDeviceFeatures2)(void* phys, PhysicalDeviceFeatures2Header* features);
 
@@ -94,6 +108,10 @@ enum {
     kVkStructureTypePhysicalDeviceRobustness2FeaturesExt = 1000286000,
 };
 
+_Static_assert(sizeof(ExtensionProperties) == 260,
+               "ExtensionProperties size must match VkExtensionProperties");
+_Static_assert(offsetof(ExtensionProperties, specVersion) == 256,
+               "ExtensionProperties.specVersion offset must match VkExtensionProperties");
 _Static_assert(offsetof(PhysicalDeviceFeatures2Header, pNext) == 8,
                "PhysicalDeviceFeatures2Header.pNext offset must match Vulkan ABI");
 _Static_assert(offsetof(Robustness2FeaturesEXT, pNext) == 8,
@@ -104,12 +122,15 @@ _Static_assert(offsetof(Robustness2FeaturesEXT, nullDescriptor) == 24,
 static GetInstanceProcAddr target;
 static GetDeviceProcAddr real_get_device_proc_addr;
 static GetSurfaceFormatsKHR real_get_surface_formats;
+static EnumerateDeviceExtensionProperties real_enumerate_device_extension_properties;
 static WaitSemaphores real_wait_semaphores;
 static GetPhysicalDeviceFeatures2 real_get_physical_device_features2;
 static GetPhysicalDeviceFeatures2 real_get_physical_device_features2_khr;
 static bool direct_icd;
 static bool panfrost_driver;
 static bool panfrost_keep_null_descriptor;
+static bool panfrost_keep_tile_image;
+static bool panfrost_keep_feedback_loop;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static uint64_t monotonic_ns(void) {
@@ -222,6 +243,63 @@ static int32_t shim_get_surface_formats(void* phys, uint64_t surface, uint32_t* 
     return n < kept ? kVkIncomplete : kVkSuccess;
 }
 
+static bool should_hide_panfrost_extension(const char* ext) {
+    if (!panfrost_keep_tile_image && strcmp(ext, "VK_EXT_shader_tile_image") == 0) return true;
+    if (!panfrost_keep_feedback_loop &&
+        (strcmp(ext, "VK_EXT_attachment_feedback_loop_layout") == 0 ||
+         strcmp(ext, "VK_EXT_attachment_feedback_loop_dynamic_state") == 0)) {
+        return true;
+    }
+    return false;
+}
+
+static int32_t shim_enumerate_device_extension_properties(void* phys, const char* layer_name,
+                                                        uint32_t* count,
+                                                        ExtensionProperties* props) {
+    EnumerateDeviceExtensionProperties real =
+        __atomic_load_n(&real_enumerate_device_extension_properties, __ATOMIC_ACQUIRE);
+    if (!real) return kVkErrorUnknown;
+    if (layer_name != NULL || (panfrost_keep_tile_image && panfrost_keep_feedback_loop)) {
+        return real(phys, layer_name, count, props);
+    }
+    if (!count) return kVkErrorUnknown;
+
+    uint32_t total = 0;
+    int32_t r = real(phys, NULL, &total, NULL);
+    if (r < 0) return r;
+    if (total == 0) {
+        *count = 0;
+        return r;
+    }
+
+    ExtensionProperties* buf = (ExtensionProperties*)malloc((size_t)total * sizeof(*buf));
+    if (!buf) return kVkErrorOutOfHostMemory;
+
+    r = real(phys, NULL, &total, buf);
+    if (r < 0) {
+        free(buf);
+        return r;
+    }
+
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (should_hide_panfrost_extension(buf[i].extensionName)) continue;
+        buf[kept++] = buf[i];
+    }
+
+    if (!props) {
+        *count = kept;
+        free(buf);
+        return kVkSuccess;
+    }
+
+    uint32_t n = *count < kept ? *count : kept;
+    if (n > 0) memcpy(props, buf, (size_t)n * sizeof(*buf));
+    *count = n;
+    free(buf);
+    return n < kept ? kVkIncomplete : kVkSuccess;
+}
+
 static void mask_panfrost_features2(PhysicalDeviceFeatures2Header* features) {
     if (!features || panfrost_keep_null_descriptor) return;
     for (VkChainOut* s = (VkChainOut*)features->pNext; s; s = s->pNext) {
@@ -255,9 +333,13 @@ static void open_loader(void) {
     const char* name = getenv("IDROID_VULKAN_DRIVER_NAME");
     const char* direct_env = getenv("IDROID_VULKAN_DIRECT");
     const char* keep_null_env = getenv("IDROID_PANVK_NULL_DESCRIPTOR");
+    const char* keep_tile_env = getenv("IDROID_PANVK_TILE_IMAGE");
+    const char* keep_fb_env = getenv("IDROID_PANVK_FEEDBACK_LOOP");
     if (!name || !name[0]) name = "libvulkan_freedreno.so";
     panfrost_driver = strstr(name, "panfrost") != NULL;
     panfrost_keep_null_descriptor = keep_null_env && keep_null_env[0] == '1';
+    panfrost_keep_tile_image = keep_tile_env && keep_tile_env[0] == '1';
+    panfrost_keep_feedback_loop = keep_fb_env && keep_fb_env[0] == '1';
     char dir_buf[PATH_MAX];
     const char* driver_dir = dir;
     if (dir && dir[0]) {
@@ -352,6 +434,14 @@ __attribute__((visibility("default"))) VoidFunction vkGetInstanceProcAddr(void* 
             if (fn) {
                 __atomic_store_n(&real_get_physical_device_features2_khr, fn, __ATOMIC_RELEASE);
                 return (VoidFunction)shim_get_physical_device_features2_khr;
+            }
+        } else if ((!panfrost_keep_tile_image || !panfrost_keep_feedback_loop) &&
+                   strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0) {
+            EnumerateDeviceExtensionProperties fn =
+                (EnumerateDeviceExtensionProperties)target(instance, name);
+            if (fn) {
+                __atomic_store_n(&real_enumerate_device_extension_properties, fn, __ATOMIC_RELEASE);
+                return (VoidFunction)shim_enumerate_device_extension_properties;
             }
         }
     }
