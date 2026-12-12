@@ -600,7 +600,9 @@ void map_shared_cache(const char* guest_dir) {
   }
   closedir(d);
   if (gpu::present()) {
-    if (identity::phone()) restore_metal_compositor(); else restore_replaced_words(host);
+    // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
+    // looks before it writes).
+    if (identity::ios()) restore_metal_compositor(); else restore_replaced_words(host);
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();

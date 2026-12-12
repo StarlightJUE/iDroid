@@ -126,7 +126,7 @@
     <string name="ipa_no_payload">%1$s has no app in it (no Payload folder).</string>
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
-    <string name="ipa_phone_only">Apps are installed on the iPhone: switch to it in Settings first.</string>
+    <string name="ipa_phone_only">Apps are installed on the iPhone or the iPad: switch to one in Settings first.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
 
     <string name="local_open">Open local IPSW</string>
@@ -183,4 +183,10 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <string name="diag_title">Boot and display diagnostics</string>
+    <string name="diag_none">No local boot recorded in this app session.</string>
+    <string name="diag_ended">Ended</string>
+    <string name="diag_host">Available RAM  %1$d / %2$d MiB\nAndroid thermal status  %3$s</string>
+    <string name="diag_boot">Boot elapsed  %1$s\nProcess started  %2$s\nPanel connected  %3$s\nFirst frame observed  %4$s\nHome ready signal  %5$s\nRendering requested  %9$s\n\nTime since last frame  %6$s\nLast sample  %7$s fps (%8$s ago)\n\nSampled while the panel is visible. Static content can have zero updates.</string>
+    <string-array name="diag_heat"><item>None</item><item>Light</item><item>Moderate</item><item>Severe</item><item>Critical</item><item>Emergency</item><item>Shutdown</item></string-array>
 </resources>

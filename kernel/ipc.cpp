@@ -1889,8 +1889,12 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
-    shm::wait(&p->seq, seq, left);
+    bool interrupted = false;
+    shm::wait(&p->seq, seq, left, &interrupted);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
+    // A signal ends the wait, as it does XNU's abortable one: the caller gets
+    // KERN_ABORTED (EINTR) rather than sleeping out the timeout.
+    if (interrupted) return 14;  // KERN_ABORTED
   }
 }
 

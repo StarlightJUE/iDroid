@@ -70,7 +70,7 @@ PersonaTable* personas() {
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
       // caller's (containermanagerd refuses a client without one): there every process is
       // in the kernel's system persona unless it was put in another.
-      if (!identity::phone()) {
+      if (!identity::ios()) {
         persona_fill(g_personas->info[2], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0, "system");
         g_personas->n = 3;
       }
@@ -235,7 +235,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
     }
     case B_memorystatus_get_level:
-      if (a[0]) { int32_t lvl = 80; memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
+      if (a[0]) { int32_t lvl = proc::memorystatus_level(); memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
       *out = Sys::ok();
       return true;
     case B_proc_rlimit_control:

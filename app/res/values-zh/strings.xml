@@ -124,7 +124,7 @@
     <string name="ipa_no_payload">%1$s 里没有 App（缺少 Payload 文件夹）。</string>
     <string name="ipa_no_ios">请先在 iDroid 中完成 iOS 的设置。</string>
     <string name="ipa_no_space">存储空间不足：需要 %1$s，可用 %2$s。</string>
-    <string name="ipa_phone_only">App 只能安装到 iPhone：请先在设置中切换到 iPhone。</string>
+    <string name="ipa_phone_only">App 只能安装到 iPhone 或 iPad：请先在设置中切换。</string>
     <string name="ipa_read_failed">无法读取 %1$s。</string>
 
     <string name="local_open">打开本地 IPSW</string>
@@ -180,4 +180,10 @@
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
 
+    <string name="diag_title">启动与显示诊断</string>
+    <string name="diag_none">本次应用运行期间没有本地启动记录。</string>
+    <string name="diag_ended">已结束</string>
+    <string name="diag_host">可用内存  %1$d / %2$d MiB\n安卓温控状态  %3$s</string>
+    <string name="diag_boot">启动至今  %1$s\n进程启动  %2$s\n面板连接  %3$s\n首次观测到画面  %4$s\n桌面就绪信号  %5$s\n请求渲染模式  %9$s\n\n距上次画面更新  %6$s\n最近采样  %7$s fps（%8$s 前）\n\n仅面板可见时采样。静止画面可能没有更新。</string>
+    <string-array name="diag_heat"><item>正常</item><item>轻度</item><item>中度</item><item>严重</item><item>临界</item><item>紧急</item><item>关机</item></string-array>
 </resources>

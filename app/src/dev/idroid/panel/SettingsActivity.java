@@ -44,6 +44,17 @@ public final class SettingsActivity extends Activity {
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
+    private final BootDiagnostics diagnostics = new BootDiagnostics();
+
+    @Override protected void onStart() {
+        super.onStart();
+        diagnostics.resume();
+    }
+
+    @Override protected void onStop() {
+        diagnostics.pause();
+        super.onStop();
+    }
     private boolean checking, collecting;
 
     @Override
@@ -181,6 +192,7 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
+        row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));

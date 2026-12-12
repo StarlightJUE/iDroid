@@ -22,11 +22,11 @@ Upstream-Status: Pending
 Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- crates/reims-vgpu/src/graphics/compile.rs | 208 +++++++++++++++++++---
- 1 file changed, 182 insertions(+), 26 deletions(-)
+ crates/reims-vgpu/src/graphics/compile.rs | 226 +++++++++++++++++++---
+ 1 file changed, 200 insertions(+), 26 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index 026af6f8799446f946464dbe5bd37122d7ffc29e..1a9e568b8714bd7b250c72821f3ea825d21f68c7 100644
+index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6d427043f 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
 @@ -26,7 +26,19 @@
@@ -154,7 +154,29 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..1a9e568b8714bd7b250c72821f3ea825
          if started == 0 {
              log::warn!(
                  target: "reims_vgpu::graphics",
-@@ -1162,10 +1196,10 @@ mod tests {
+@@ -712,6 +746,21 @@ impl Gate {
+     }
+ }
+ 
++/// Opens its [`Gate`] as it drops (tests only). A test that shuts a gate and then fails an
++/// assertion unwinds without reaching its `gate.set(true)`, leaving the compiles it held blocked;
++/// the exit hook would then wait out the pool's deadline for those workers. Holding the gate
++/// through this guard opens it on both the passing and the panicking path, so the threads come
++/// free before the hook arms.
++#[cfg(test)]
++struct OpensOnDrop(Arc<Gate>);
++
++#[cfg(test)]
++impl Drop for OpensOnDrop {
++    fn drop(&mut self) {
++        self.0.set(true);
++    }
++}
++
+ /// A pipeline create's ticket ([`Pending::begin`]): its pipeline's id, and a number no other
+ /// create of the device's life takes, across destroys, closes, contexts given their number again
+ /// and resets. Its compile's [`Pending::live`] and [`Pending::finish`] name it.
+@@ -1162,10 +1211,10 @@ mod tests {
          assert!(!stderr.contains("the second compile ran"), "{stderr}");
      }
  
@@ -169,7 +191,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..1a9e568b8714bd7b250c72821f3ea825
      /// pool took the compiles: a thread put off between its take and its compile's start lets a
      /// compile taken after its own start first. The order alone is checked, not when the create
      /// finished: one compile time after the release on an idle host, it took more than three
-@@ -1206,7 +1240,7 @@ mod tests {
+@@ -1206,7 +1255,7 @@ mod tests {
          let taken = pool.taken();
          let at = taken.iter().position(|&context| context == 2);
          assert!(
@@ -178,7 +200,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..1a9e568b8714bd7b250c72821f3ea825
              "context 2's create was taken late: {taken:?}, started in {:?}",
              starts.lock().clone()
          );
-@@ -1356,6 +1390,128 @@ mod tests {
+@@ -1356,6 +1405,131 @@ mod tests {
          );
      }
  
@@ -204,6 +226,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..1a9e568b8714bd7b250c72821f3ea825
 +        pool.favour(2);
 +        let gate = Arc::new(Gate::default());
 +        gate.set(false);
++        let _open = OpensOnDrop(Arc::clone(&gate));
 +        for _ in 0..5 {
 +            endless(&pool, &gate, CompileKind::Pipeline, 1);
 +        }
@@ -240,6 +263,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..1a9e568b8714bd7b250c72821f3ea825
 +            let starts = Starts::default();
 +            let gate = Arc::new(Gate::default());
 +            gate.set(false);
++        let _open = OpensOnDrop(Arc::clone(&gate));
 +            for _ in 0..3 {
 +                endless(&pool, &gate, held, 1);
 +            }
@@ -266,6 +290,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..1a9e568b8714bd7b250c72821f3ea825
 +        let starts = Starts::default();
 +        let gate = Arc::new(Gate::default());
 +        gate.set(false);
++        let _open = OpensOnDrop(Arc::clone(&gate));
 +        for _ in 0..4 {
 +            endless(&pool, &gate, CompileKind::Pipeline, 1);
 +        }

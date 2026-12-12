@@ -26,6 +26,7 @@ final class Kernel {
      * PanelLink.PORT, unless another program had that pair when the system was booted (#114).
      */
     static volatile int panelPort = PanelLink.PORT;
+    static volatile BootStats stats;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
@@ -54,6 +55,8 @@ final class Kernel {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
         }
+        BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
+        stats = boot;
         File home = home(c);
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
@@ -70,7 +73,7 @@ final class Kernel {
         cmd.add(TorchLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        boolean phone = Device.current(c) == Device.PHONE;
+        boolean phone = Device.current(c).ios();  // an iPad's window server is the phone's
         java.util.List<String> gpu = Gpu.start(c, home);
         cmd.addAll(gpu);
         if (phone && gpu.isEmpty()) {
@@ -90,6 +93,7 @@ final class Kernel {
             cmd.add(String.valueOf(port));
         }
         cmd.addAll(extra);
+        boolean requestsGpu = BootStats.requestsGpu(cmd);
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         try {
@@ -98,11 +102,17 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
+            synchronized (boot) {
+                boot.launched = android.os.SystemClock.elapsedRealtime();
+                boot.child = process;
+                boot.gpu = requestsGpu;
+            }
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
+            synchronized (boot) { boot.failed = true; }
             Log.e(TAG, "cannot start ikernel", e);
             return State.FAILED;
         }
@@ -205,6 +215,7 @@ final class Kernel {
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
         killAll();
+        stats = null;
         process = null;
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
@@ -218,6 +229,7 @@ final class Kernel {
     static synchronized void shutdown() {
         TorchLink.turnOff();
         killAll();
+        stats = null;
         process = null;
     }
 

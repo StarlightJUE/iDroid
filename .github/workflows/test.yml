@@ -113,6 +113,7 @@ jobs:
             build/android/ikernel-base
             build/host/locktest
             build/host/pathtest
+            build/host/waittest
             build/host/stattest
             build/host/torchtest
             build/host/iokittest
@@ -151,7 +152,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest build/host/torchtest build/host/iokittest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
@@ -218,7 +219,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/iokittest build/guest/*
+          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/guest/*
           [ ! -e build/android/ikernel-base ] || chmod 755 build/android/ikernel-base
           scripts/build-fwprep.sh host
       - name: IPSW

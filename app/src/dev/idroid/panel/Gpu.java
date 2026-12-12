@@ -361,6 +361,11 @@ final class Gpu {
     private static List<String> options(Context c, File home, Driver drv) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
+        // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
+        // device is what preview draws through, and excluding it crash-loops the daemon
+        // ('Output can't be nil'). The retry cost of its refused pipelines (hundreds of
+        // creations a second, each a full translation in the host) is handled host-side,
+        // where gpu-host caches refused pipeline creates instead of re-translating them.
         File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         if (!cameraProvider.isFile() || drv == Driver.PANVK)
             Collections.addAll(o, "--gpu-not", "cameracaptured");

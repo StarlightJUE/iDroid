@@ -22,6 +22,8 @@ driver answer nothing.
 The change edits the runtime's sources, which the validation crate guards, and changes what a run
 does - a compressed texture is made where it was refused - so runtime-sources.sha256 follows it and
 RUNTIME_VERSION moves from 2598 to 2599.
+
+Upstream-Status: Pending
 ---
  crates/metal2vulkan-runtime/src/error.rs              | 7 ++++---
  crates/metal2vulkan-runtime/src/pass.rs               | 9 +++++++++

@@ -57,6 +57,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
+    /**
+     * An iPad's panel is larger than a phone's screen shows well: two fingers make it larger
+     * and move it (the view, not iPadOS: its panel keeps its size, and a touch still lands
+     * where the finger is on the picture). A button in the corner gives the two fingers back
+     * to iPadOS, for its own pinches, and takes them again. A phone's panel fills this screen
+     * and a watch has its case: neither has this.
+     */
+    private final boolean zoomable;
+    private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
+    private boolean zoomTakes = true;  // main thread: two fingers are the view's, not iPadOS's
+    private float zoom = 1f;           // guarded by lock
+    private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
+    private boolean zooming, zoomButtonDown;   // main thread: the gesture under way is the view's, or the button's
+    private float zoomFrom, zoomSpan, zoomAtX, zoomAtY;  // main thread: where the gesture began
+    private final RectF zoomButton = new RectF();        // main thread
+    private final Paint zoomPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private Runnable onLayout;
     private final android.graphics.Path outline = new android.graphics.Path();  // guarded by lock
     /**
@@ -89,6 +105,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private Bitmap frame;              // guarded by lock
     private boolean surfaceReady;      // guarded by lock
     private volatile boolean panelOn = true;
+    private BootStats stats;
+    private long linkBaseline;
+
+    void observe(PanelLink source, BootStats boot, boolean fresh) {
+        synchronized (lock) {
+            if (link != source) return;
+            stats = boot;
+            linkBaseline = linkFrames;
+            if (boot != null && !fresh) boot.resume(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
+        }
+    }
+
+    void sampleFrames() {
+        synchronized (lock) {
+            if (stats != null && stats == Kernel.stats && !stats.ended())
+                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline);
+        }
+    }
+
     private boolean connected;
     private boolean ready;             // guarded by lock; iOS said its Home Screen is up
     private long connectedAt;          // guarded by lock
@@ -141,6 +176,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         Device device = Device.current(context);
         defaultAspect = device.aspect;
         watch = device == Device.WATCH;
+        zoomable = device == Device.PAD;
         readyAtLatest = watch ? WATCH_READY_MS : READY_AT_LATEST_MS;
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
@@ -305,6 +341,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         float left = (width - w) / 2, top = (height - h) / 2;
         synchronized (lock) {
+            if (zoomable && zoom > 1f) {
+                // Larger, about the point the fingers left in the middle; never further than
+                // its own edge, so no side of the view is empty that the panel could fill.
+                w *= zoom;
+                h *= zoom;
+                pixelScale *= zoom;
+                left = w <= width ? (width - w) / 2 : Math.max(width - w, Math.min(0, width / 2f - zoomX * w));
+                top = h <= height ? (height - h) / 2 : Math.max(height - h, Math.min(0, height / 2f - zoomY * h));
+                zoomX = (width / 2f - left) / w;
+                zoomY = (height / 2f - top) / h;
+            }
             screen.set(left, top, left + w, top + h);
             outline.rewind();
             if (watch) outline.addRoundRect(screen, w * WATCH_CORNER, w * WATCH_CORNER, android.graphics.Path.Direction.CW);
@@ -427,6 +474,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
                     }
                     c.restore();
+                    if (zoomable && !failed && splashStart == 0) drawZoomButton(c);
                 } finally {
                     getHolder().unlockCanvasAndPost(c);
                 }
@@ -437,6 +485,83 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             DisplayLink.alpha(this, failed ? 0 : alpha);
             refreshGestureExclusion();
         }
+    }
+
+    /** The corner's button: a lens, lit while two fingers are the view's. */
+    private void drawZoomButton(Canvas c) {
+        float d = getResources().getDisplayMetrics().density;
+        float size = ZOOM_BUTTON_DP * d, margin = ZOOM_BUTTON_MARGIN_DP * d;
+        zoomButton.set(margin, getHeight() - margin - size, margin + size, getHeight() - margin);
+        float x = zoomButton.centerX(), y = zoomButton.centerY(), r = size / 2;
+        zoomPaint.setStyle(Paint.Style.FILL);
+        zoomPaint.setColor(zoomButtonDown ? 0xCC3A3A3C : 0xAA1C1C1E);
+        c.drawCircle(x, y, r, zoomPaint);
+        zoomPaint.setStyle(Paint.Style.STROKE);
+        zoomPaint.setStrokeWidth(1.8f * d);
+        zoomPaint.setStrokeCap(Paint.Cap.ROUND);
+        zoomPaint.setColor(zoomTakes ? 0xFFFFFFFF : 0xFF8E8E93);
+        float lens = r * 0.34f, cx = x - r * 0.08f, cy = y - r * 0.08f;
+        c.drawCircle(cx, cy, lens, zoomPaint);
+        float k = 0.7071f;
+        c.drawLine(cx + lens * k, cy + lens * k, cx + lens * k + r * 0.3f, cy + lens * k + r * 0.3f, zoomPaint);
+        c.drawLine(cx - lens * 0.5f, cy, cx + lens * 0.5f, cy, zoomPaint);
+        if (zoomTakes) c.drawLine(cx, cy - lens * 0.5f, cx, cy + lens * 0.5f, zoomPaint);
+    }
+
+    /**
+     * Two fingers that are the view's (class comment on zoomable): the panel grows by how far
+     * they part and goes where they go, the point of it that was between them staying between
+     * them. True while the gesture is the view's: iOS sees none of it.
+     */
+    private boolean zoomTouch(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (zoomButtonDown || (action == MotionEvent.ACTION_DOWN && zoomButton.contains(e.getX(), e.getY()))) {
+            if (action == MotionEvent.ACTION_DOWN) {
+                zoomButtonDown = true;
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (action == MotionEvent.ACTION_UP && zoomButton.contains(e.getX(), e.getY())) zoomTakes = !zoomTakes;
+                zoomButtonDown = false;
+            }
+            draw();
+            return true;
+        }
+        if (!zoomTakes) return false;
+        if (!zooming) {
+            if (action != MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() != 2) return false;
+            cancelTouches();  // the first finger's touch was iOS's until now: it ends there
+            zooming = true;
+            zoomSpan = 0;  // measured at the first move
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            zooming = false;
+            return true;
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_POINTER_DOWN) {
+            zoomSpan = 0;  // other fingers: the gesture goes on from where they are
+            return true;
+        }
+        if (action != MotionEvent.ACTION_MOVE || e.getPointerCount() < 2) return true;
+        float x0 = e.getX(0), y0 = e.getY(0), x1 = e.getX(1), y1 = e.getY(1);
+        float span = (float) Math.hypot(x1 - x0, y1 - y0), mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+        int width = getWidth(), height = getHeight();
+        synchronized (lock) {
+            if (zoomSpan <= 0 || screen.isEmpty()) {
+                zoomSpan = Math.max(1f, span);
+                zoomFrom = zoom;
+                zoomAtX = (mx - screen.left) / Math.max(1f, screen.width());
+                zoomAtY = (my - screen.top) / Math.max(1f, screen.height());
+                return true;
+            }
+            float to = Math.max(1f, Math.min(ZOOM_MOST, zoomFrom * span / zoomSpan));
+            float w = screen.width() / zoom * to, h = screen.height() / zoom * to;
+            zoom = to;
+            // The point that was between the fingers is between them still.
+            zoomX = (width / 2f - (mx - zoomAtX * w)) / w;
+            zoomY = (height / 2f - (my - zoomAtY * h)) / h;
+        }
+        layoutScreen(width, height);
+        draw();
+        return true;
     }
 
     /**
@@ -635,6 +760,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (link != source) return;
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
+            if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
             connectedAt = now;
             if (wasUp) downSince = now;
@@ -651,6 +777,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
+            if (isReady && stats != null) stats.home(android.os.SystemClock.elapsedRealtime());
             if (isReady && !ready) {
                 readyAt = now;
                 framesAtReady = framesSeen = DisplayLink.frames() + linkFrames;
@@ -702,8 +829,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;  // some report no ydpi
         float band = RIM_MM / 25.4f * dpi;
         synchronized (lock) {
-            if (py >= screen.bottom - band) return screen.bottom;
-            if (py <= screen.top + band) return screen.top;
+            // An iPad's panel ends in the middle of this screen, with nothing of the glass's
+            // edge about it: a finger comes down there where it is, on the Dock, and only an
+            // edge of the panel that is this screen's own (the panel made larger) is a rim.
+            boolean bottomRim = !zoomable || screen.bottom >= getHeight() - band;
+            boolean topRim = !zoomable || screen.top <= band;
+            if (bottomRim && py >= screen.bottom - band) return screen.bottom;
+            if (topRim && py <= screen.top + band) return screen.top;
             return py;
         }
     }
@@ -894,6 +1026,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
+        if (zoomable && zoomTouch(e)) return true;
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {

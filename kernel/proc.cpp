@@ -18,9 +18,11 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -90,6 +92,8 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
+  std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
+                                   // so forks and other processes read pid 1's live value)
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -224,6 +228,7 @@ void* shared_slot(const char* name, size_t size) {
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
+  g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
   Proc& p = g->procs[0];
@@ -348,6 +353,156 @@ void on_exit(int status) {
   self().task_gone = true;
 }
 
+// Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
+// memorystatus_get_level): XNU exposes available memory as a percentage of total memory
+// (0..100, falling as pressure rises; the base answered a constant 80). iOS sheds processes
+// itself when memory runs out, lowest priority first; ikernel has no memorystatus daemon,
+// and until now the first thing to die under Android pressure was the panel app whole
+// (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
+// MemAvailable and under pressure kills restartable guest processes: on-demand extensions
+// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
+// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+// DNS daemons), active camera capture, and foreground apps are never shed.
+int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+
+namespace {
+
+bool protected_daemon(const char* path) {
+  static constexpr std::string_view kProtectedPaths[] = {
+      "/usr/libexec/idroid-installd",
+      "/usr/libexec/idroid-dns",
+      "/usr/libexec/cameracaptured",
+  };
+  const std::string_view p(path);
+  for (std::string_view prot : kProtectedPaths)
+    if (p == prot) return true;
+  // Core system daemons matching fwprep's launchdCoreKeepLabels set, matched by
+  // full executable basename rather than 16-byte truncated p.comm (which would
+  // truncate containermanagerd, iconservicesagent, MobileFileIntegrity, etc.).
+  const size_t slash = p.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
+  static constexpr std::string_view kCore[] = {
+      "launchd",              "SpringBoard",         "backboardd",       "runningboardd",
+      "configd",              "logd",                "tccd",             "securityd",
+      "notifyd",              "distnoted",           "fseventsd",        "containermanagerd",
+      "cfprefsd",             "lsd",                 "trustd",           "timed",
+      "powerd",               "powerexceptionsd",    "UserEventAgent",   "mDNSResponder",
+      "audiomxd",             "iconservicesagent",   "pkd",              "fontservicesd",
+      "keybagd",              "usermanagerd",        "MobileFileIntegrity", "apfs_iosd",
+      "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
+      "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
+      "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
+      "idroid-dns",           "cameracaptured",
+  };
+  for (std::string_view k : kCore)
+    if (base == k) return true;
+  return false;
+}
+
+void shed_under_pressure() {
+  static std::atomic<int64_t> last_ns{0};
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  // Claim this second's look only when actually taking it: poll_children runs on every
+  // process event, and stamping the time on every call would push the next look out forever
+  // exactly while events churn.
+  int64_t last = last_ns.load();
+  if (now - last < 1000000000LL) return;
+  if (!last_ns.compare_exchange_strong(last, now)) return;
+
+  long total_kb = 0, avail_kb = 0;
+  if (FILE* f = fopen("/proc/meminfo", "r")) {
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
+      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
+    }
+    fclose(f);
+  }
+  if (total_kb <= 0) return;
+  long pct = avail_kb * 100 / total_kb;
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  g->mem_level = static_cast<int32_t>(pct);
+  if (pct >= 12) return;
+  const bool severe = pct < 6;
+
+  struct Victim {
+    int32_t pid;
+    int32_t host;
+    int tier;
+    char path[256];
+  };
+  static thread_local Victim victims[kMaxProcs];
+  int n = 0;
+  {
+    shm::Hold h(g->lock);
+    for (auto& p : g->procs) {
+      if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
+      const std::string_view gp(p.path);
+      int tier;
+      if (gp.find(".appex/") != std::string_view::npos)
+        tier = 0;  // on-demand extension: shed first, restarted when asked again
+      else if (severe && !protected_daemon(p.path) &&
+               gp.find(".app/") == std::string_view::npos &&
+               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
+        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
+      else
+        continue;
+      victims[n].pid = p.pid;
+      victims[n].host = p.host_pid;
+      victims[n].tier = tier;
+      snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
+      ++n;
+    }
+  }
+  // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
+  // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
+  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
+  // and entries are recorded only after a successful kill.
+  constexpr int kCooldownCap = 512;
+  constexpr int64_t kCooldownNs = 20000000000LL;
+  static struct {
+    uint64_t hash;
+    int64_t at_ns;
+  } shed[kCooldownCap];
+  const int budget = severe ? 16 : 8;
+  int killed = 0;
+  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+    for (int i = 0; i < n && killed < budget; ++i) {
+      if (victims[i].tier != tier) continue;
+      uint64_t vh = 1469598103934665603ull;
+      for (const char* s = victims[i].path; *s; ++s) {
+        vh ^= static_cast<uint8_t>(*s);
+        vh *= 1099511628211ull;
+      }
+      if (vh == 0) vh = 1;
+      bool recent = false;
+      int free_slot = -1;
+      for (int j = 0; j < kCooldownCap; ++j) {
+        if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
+          recent = true;
+          break;
+        }
+        if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
+          free_slot = j;
+      }
+      if (recent) continue;
+      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      ++killed;
+      if (free_slot >= 0) {
+        shed[free_slot].hash = vh;
+        shed[free_slot].at_ns = now;
+      }
+      logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
+           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+    }
+  }
+}
+
+}  // namespace
+
 // A process that is killed (SIGKILL from another guest, from Android, a crash inside the
 // kernel) never gets to say so. Its parent finds out here: called from time to time in
 // every process that has children, it marks those that have died exited (EVFILT_PROC
@@ -390,6 +545,7 @@ bool poll_children() {
     torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
   }
+  if (self().pid == 1) shed_under_pressure();
   return running;
 }
 
@@ -765,7 +921,7 @@ uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return kNoPersona;
-  if (p->persona == kNoPersona && !identity::phone()) return kSystemPersona;
+  if (p->persona == kNoPersona && !identity::ios()) return kSystemPersona;
   return p->persona;
 }
 

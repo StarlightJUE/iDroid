@@ -1595,12 +1595,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (cond) {
         uint64_t kr = ipc::semaphore_wait(cond, ns);
-        if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
         if (kr == 0) return Sys::ok();
+        if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
+        // KERN_ABORTED: a signal ended the wait, which XNU reports as EINTR; a
+        // destroyed semaphore is EINVAL.
+        return Sys::fail(kr == 14 ? d::EINTR_ : d::EINVAL_);
       }
       if (ns > 0) {
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
-        nanosleep(&ts, nullptr);
+        if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) return Sys::fail(d::EINTR_);
       }
       return Sys::fail(d::ETIMEDOUT_);
     }

@@ -113,7 +113,7 @@ const Entry kEntries[] = {
     {"kern.prng.user_reseed_count", {0}, [] { return i64(0); }},
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
-    {"kern.memorystatus_level", {0}, [] { return i32(80); }},
+    {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
     {"hw.machine", {6, 1}, [] { return str(identity::get().machine); }},
     {"hw.model", {6, 2}, [] { return str(identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},

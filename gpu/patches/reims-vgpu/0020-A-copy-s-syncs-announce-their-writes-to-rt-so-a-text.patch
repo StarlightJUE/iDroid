@@ -23,8 +23,8 @@ Signed-off-by: declan-wright <177784234+declan-wright@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../src/rt_platform/buffer.rs                 |   9 ++
- .../src/rt_platform/copied.rs                 | 112 +++++++++++++++++-
- 2 files changed, 116 insertions(+), 5 deletions(-)
+ .../src/rt_platform/copied.rs                 | 119 +++++++++++++++++-
+ 2 files changed, 123 insertions(+), 5 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 index f3ff2a802a577c06d65f0603dc3fb37972c2c9da..60a27f897f774ef50e42a6a248c8eac5493a5b07 100644
@@ -47,7 +47,7 @@ index f3ff2a802a577c06d65f0603dc3fb37972c2c9da..60a27f897f774ef50e42a6a248c8eac5
          && let Err(error) = buffer.rt().did_modify_range(0, bytes.len())
      {
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..704d78713f3d535bcd54ae95471ad11cf58e80d5 100644
+index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0e2f3e754 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 @@ -98,6 +98,14 @@
@@ -100,16 +100,20 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..704d78713f3d535bcd54ae95471ad11c
              for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
                  if now != was {
                      // SAFETY: the word lies in the copy's first bytes, the length of the pages,
-@@ -1288,6 +1303,8 @@ impl Copied {
+@@ -1288,6 +1303,12 @@ impl Copied {
                  }
              }
          }
-+        drop(held);
++        // Announced while the baseline still reads as taken: a second sync cannot see the bytes
++        // as already synced, and submit a texture read, before rt learns of the write. The lock
++        // order is a copy's baseline then rt's work lock; no path holds rt's work lock and takes
++        // a copy's (rt runs the platform's handlers with no lock held).
 +        runs.announce(self);
++        drop(held);
          (written, scanned)
      }
  
-@@ -1303,10 +1320,12 @@ impl Copied {
+@@ -1303,10 +1324,14 @@ impl Copied {
      /// in flight (`gpu_dirty`); else each chunk of `chunks` as it is, with no compare. The bytes
      /// written, twice.
      fn copy_drops(&self, chunks: impl Iterator<Item = Range<usize>>, writes: bool) -> (u64, u64) {
@@ -118,17 +122,19 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..704d78713f3d535bcd54ae95471ad11c
          if writes {
              self.gpu_dirty.store(true, Ordering::Release);
              let len = self.copy_whole_locked();
-+            drop(held);
++            // Announced before the baseline lock goes, as in `copy_in_use`: a second sync must
++            // not submit a texture read before rt learns of the write.
 +            self.announce(0..self.len);
++            drop(held);
              return (len, len);
          }
          let dirty = self.gpu_dirty.swap(false, Ordering::AcqRel);
-@@ -1315,14 +1334,18 @@ impl Copied {
+@@ -1315,14 +1340,18 @@ impl Copied {
              if self.writers_in_flight.load(Ordering::Acquire) > 0 {
                  self.gpu_dirty.store(true, Ordering::Release);
              }
-+            drop(held);
 +            self.announce(0..self.len);
++            drop(held);
              return (len, len);
          }
          let mut written = 0_u64;
@@ -142,7 +148,7 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..704d78713f3d535bcd54ae95471ad11c
              // SAFETY: the run's bytes lie in the pages, readable until the copy goes, and in the
              // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
              // write at any time is read.
-@@ -1335,6 +1358,8 @@ impl Copied {
+@@ -1335,6 +1364,8 @@ impl Copied {
              }
              written += (past - at).to_u64();
          }
@@ -151,7 +157,7 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..704d78713f3d535bcd54ae95471ad11c
          (written, written)
      }
  
-@@ -1374,8 +1399,22 @@ impl Copied {
+@@ -1374,8 +1405,23 @@ impl Copied {
      /// Writes the whole of the pages into the copy again, the GPU's writes to it put back ("Writes
      /// dropped", "Unchanging pages"); the pages are never written: the bytes written.
      fn copy_whole(&self) -> u64 {
@@ -159,8 +165,9 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..704d78713f3d535bcd54ae95471ad11c
 -        self.copy_whole_locked()
 +        let held = self.base.lock();
 +        let len = self.copy_whole_locked();
-+        drop(held);
++        // As `copy_in_use`: announced before the baseline lock goes.
 +        self.announce(0..self.len);
++        drop(held);
 +        len
 +    }
 +
@@ -176,7 +183,7 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..704d78713f3d535bcd54ae95471ad11c
      }
  
      /// [`Self::copy_whole`] with [`Self::base`] already locked.
-@@ -1388,6 +1427,47 @@ impl Copied {
+@@ -1388,6 +1434,47 @@ impl Copied {
      }
  }
  
@@ -224,7 +231,7 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..704d78713f3d535bcd54ae95471ad11c
  /// The chunk at `from` read into `into` with a raw copy, as memory others write at any time is
  /// read.
  ///
-@@ -2033,4 +2113,26 @@ mod tests {
+@@ -2033,4 +2120,26 @@ mod tests {
              "the chunk read alone again"
          );
      }

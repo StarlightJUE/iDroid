@@ -79,7 +79,7 @@ final class Setup {
      * layout. SpringBoard writes IconState.plist once it reaches the Home Screen.
      */
     static boolean firstBoot(Context c) {
-        if (Device.current(c) != Device.PHONE) return false;  // no SpringBoard, and no such wait
+        if (!Device.current(c).ios()) return false;  // no SpringBoard, and no such wait
         return !new File(Kernel.home(c), "root/private/var/mobile/Library/SpringBoard/IconState.plist").exists();
     }
 

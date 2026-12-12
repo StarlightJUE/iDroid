@@ -4,7 +4,7 @@ Date: Fri, 11 Dec 2026 17:38:06 +0100
 Subject: [PATCH] A kernel's volatile images take the Vulkan memory model where
  the device has it
 
-The PowerVR C-Series driver (26.1, the Pixel 10 and 11 Pro XL) faults in
+The PowerVR C-Series driver (26.1, the Pixel 11 Pro XL) faults in
 vkCreateComputePipelines over a kernel whose array of storage images is
 decorated Volatile. The fault is guarded, so the pipeline is only refused,
 but the driver is left unusable: the camera's image pipeline (cameracaptured)

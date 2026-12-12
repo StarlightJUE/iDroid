@@ -10,14 +10,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * The devices this app can be: an iPhone, as always, or an Apple Watch. Each has its own
- * firmware (one build, for one model; tools/fwprep/install.go has the same members) and its
- * own place under files/: the phone's is files/ itself, where it always was, the watch's
- * files/watch/. One runs at a time; the settings choose which (the file files/device names
- * it, absent for the phone).
+ * The devices this app can be: an iPhone, as always, an Apple Watch or an iPad. Each has its
+ * own firmware (one build, for one model; tools/fwprep/install.go has the same members) and
+ * its own place under files/: the phone's is files/ itself, where it always was, the watch's
+ * files/watch/, the iPad's files/pad/. One runs at a time; the settings choose which (the
+ * file files/device names it, absent for the phone).
  */
 enum Device {
-    PHONE("iPhone14,7", "iPhone 14", "iOS", "27.2.1", "24B156", null,
+    PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
             "https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/"
                     + "iPhone14,7_27.2.1_24B156_Restore.ipsw",
             11435790353L,
@@ -26,17 +26,29 @@ enum Device {
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
-    WATCH("Watch7,1", "Apple Watch Series 9", "watchOS", "27.2", "24S118", "watch",
+    WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
                     + "Watch7,1_27.2_24S118_Restore.ipsw",
             5578255034L,
             new String[] {"Firmware/all_flash/DeviceTree.n207sap.im4p", "141-08453-168.dmg.aea"},
             new long[] {39628L, 5033164800L},
             new long[] {11_201_016_522L, 0L, 1_200_000_000L, 10_000_000L, 300_000_000L},
-            24_000_000_000L, 352f / 430f, 352);
+            24_000_000_000L, 352f / 430f, 352),
+    /**
+     * iPad mini (6th generation), Wi-Fi: the phone's chip (A15) and the phone's build of the
+     * system, as iPadOS. Its firmware is laid out as the phone's is, OS cryptex and all.
+     */
+    PAD("iPad14,1", "iPad mini (6th generation)", "iPad", "iPadOS", "27.2.1", "24B156", "pad",
+            "https://updates.cdn-apple.com/2026FallFCS/3817acb0-03ca-45b0-9e74-e37622c5d7a6/"
+                    + "iPad_Fall_2021_27.2.1_24B156_Restore.ipsw",
+            11076975641L,
+            new String[] {"Firmware/all_flash/DeviceTree.j310ap.im4p", "141-09336-234.dmg.aea", "141-10472-224.dmg.aea"},
+            new long[] {40079L, 2415919104L, 8053063680L},
+            new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 1488f / 2266f, 1488);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
-    final String model, name, system, version, build;
+    final String model, name, kind, system, version, build;
     private final String subdirectory;  // of files/, or null for files/ itself
     final String ipswUrl;
     final long ipswSize;
@@ -52,10 +64,11 @@ enum Device {
     /** The panel's width in its own pixels, likewise. */
     final int panelWidth;
 
-    Device(String model, String name, String system, String version, String build, String subdirectory, String ipswUrl,
+    Device(String model, String name, String kind, String system, String version, String build, String subdirectory, String ipswUrl,
            long ipswSize, String[] members, long[] sizes, long[] installWeights, long storageNeeded, float aspect, int panelWidth) {
         this.model = model;
         this.name = name;
+        this.kind = kind;
         this.system = system;
         this.version = version;
         this.build = build;
@@ -75,6 +88,14 @@ enum Device {
         long n = 0;
         for (long s : sizes) n += s;
         return n;
+    }
+
+    /**
+     * Whether the device's system is iOS, a phone's or an iPad's: with SpringBoard, the apps
+     * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
+     */
+    boolean ios() {
+        return this != WATCH;
     }
 
     /** The device tree's file name (the download keeps the base name). */
@@ -97,7 +118,7 @@ enum Device {
     CharSequence words(CharSequence text) {
         if (this == PHONE || text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
-        String[][] swaps = {{PHONE.name, name}, {"iPhone", "Apple Watch"}, {PHONE.system, system}};
+        String[][] swaps = {{PHONE.name, name}, {PHONE.kind, kind}, {PHONE.system, system}};
         for (String[] swap : swaps)
             for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
                 b.replace(at, at + swap[0].length(), swap[1]);

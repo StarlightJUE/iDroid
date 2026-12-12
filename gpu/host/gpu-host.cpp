@@ -317,6 +317,7 @@ struct Client {
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
+  uint64_t refusal_cache_hits = 0;             // -v: cached pipeline refusals answered without posting
   std::chrono::steady_clock::time_point calls_since;
   // And what was in the command buffers it posted meanwhile: encoders by kind, draws, bytes.
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
@@ -989,6 +990,43 @@ class Host {
     if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
   }
 
+  // A pipeline create's identity, for refused_pipelines_: its type, the libraries its
+  // functions come from (the client's own obj_ids for them, stable across its retries), and
+  // everything from the first name offset on - the descriptor proper and the message tail
+  // (names, constants, layouts). Excluded: the header and the new pipeline's obj_id, which
+  // the client picks afresh for every attempt. False for layouts this does not know (mesh).
+  bool pipeline_refusal_key(uint32_t type, const uint8_t* message, uint64_t size, uint64_t* key) {
+    size_t skip;
+    if (type == RGFX_CMD_RENDER_PIPELINE_CREATE && size >= sizeof(RgfxRenderPipelineCreate))
+      skip = offsetof(RgfxRenderPipelineCreate, vertex_name_offset);
+    else if (type == RGFX_CMD_COMPUTE_PIPELINE_CREATE && size >= sizeof(RgfxComputePipelineCreate))
+      skip = offsetof(RgfxComputePipelineCreate, name_offset);
+    else
+      return false;
+    if (size <= skip) return false;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](const uint8_t* p, size_t n) {
+      for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+      }
+    };
+    mix(reinterpret_cast<const uint8_t*>(&type), sizeof type);
+    if (type == RGFX_CMD_RENDER_PIPELINE_CREATE) {
+      RgfxRenderPipelineCreate m;
+      memcpy(&m, message, sizeof m);
+      mix(reinterpret_cast<const uint8_t*>(&m.vertex_library_obj_id), sizeof m.vertex_library_obj_id);
+      mix(reinterpret_cast<const uint8_t*>(&m.fragment_library_obj_id), sizeof m.fragment_library_obj_id);
+    } else {
+      RgfxComputePipelineCreate m;
+      memcpy(&m, message, sizeof m);
+      mix(reinterpret_cast<const uint8_t*>(&m.function_library_obj_id), sizeof m.function_library_obj_id);
+    }
+    mix(message + skip, static_cast<size_t>(size - skip));
+    *key = h ? h : 1;
+    return true;
+  }
+
   // A pipeline the device would not make: what draws with it stays blank or garbled (a
   // wallpaper, a widget), or its process aborts. Said without --verbose, with the client and
   // the function, at most 64 times a run.
@@ -1235,6 +1273,10 @@ class Host {
     if (!c.submits_noted.empty()) all += "; submits by type";
     for (const auto& [type, n] : c.submits_noted) all += " " + std::to_string(type) + ":" + std::to_string(n);
     c.submits_noted.clear();
+    if (c.refusal_cache_hits) {
+      all += "; refusal cache hits " + std::to_string(c.refusal_cache_hits);
+      c.refusal_cache_hits = 0;
+    }
     if (!all.empty() && !asleep.empty()) all += ";";
     all += asleep;
     say("calls: %s: %llu in %.2f s, %.1f ms here;%s", c.name.c_str(), (unsigned long long)count,
@@ -1495,6 +1537,43 @@ class Host {
             return kIOReturnSuccess;
           }
         }
+        // A pipeline create the device has recently refused: answer from the cache with a
+        // fresh seqno and the current pipeline's obj_id, without posting it for translation
+        // again. Entries expire after kRefusalCacheTtl so a transient refusal (e.g. sampler
+        // index exhaustion) can recover once capacity returns.
+        uint64_t refusal_key = 0;
+        if (rgfxSubmitIsPipelineCreate(type) &&
+            pipeline_refusal_key(type, struct_in, size, &refusal_key)) {
+          std::vector<uint8_t> cached;
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            auto it = refused_pipelines_.find(refusal_key);
+            if (it != refused_pipelines_.end()) {
+              if (std::chrono::steady_clock::now() - it->second.at < kRefusalCacheTtl) {
+                cached = it->second.reply;
+                if (g_verbose) c.refusal_cache_hits++;
+              } else {
+                refused_pipelines_.erase(it);
+              }
+            }
+          }
+          if (cached.size() >= sizeof(RgfxPipelineReflection)) {
+            uint64_t seqno;
+            {
+              std::lock_guard<std::mutex> posting(post_lock_);
+              seqno = ++seqno_;
+            }
+            RgfxPipelineReflection refl;
+            memcpy(&refl, cached.data(), sizeof refl);
+            refl.header.seqno = seqno;
+            refl.obj_id = obj_id;
+            memcpy(cached.data(), &refl, sizeof refl);
+            out[0] = seqno;
+            const size_t n = std::min<size_t>({cached.size(), rq.struct_out_max, kLifecycleReplyMax});
+            struct_out.assign(cached.begin(), cached.begin() + static_cast<ptrdiff_t>(n));
+            return kIOReturnSuccess;
+          }
+        }
         // The answers the client waits for (the kext's submitMethod).
         uint32_t reply_type = 0;
         if (rgfxSubmitIsPipelineCreate(type))
@@ -1551,8 +1630,19 @@ class Host {
           RgfxPipelineReflection reflection = {};
           if (reply.size() >= sizeof reflection) {
             memcpy(&reflection, reply.data(), sizeof reflection);
-            if (reflection.status != RGFX_PIPELINE_OK)
+            if (reflection.status != RGFX_PIPELINE_OK) {
               pipeline_refused(c.name, type, struct_in, size, reflection.status);
+              if (refusal_key) {
+                std::lock_guard<std::mutex> hold(lock_);
+                const auto now = std::chrono::steady_clock::now();
+                if (refused_pipelines_.size() >= 512) {
+                  for (auto it = refused_pipelines_.begin(); it != refused_pipelines_.end();)
+                    it = (now - it->second.at >= kRefusalCacheTtl) ? refused_pipelines_.erase(it) : ++it;
+                  if (refused_pipelines_.size() >= 512) refused_pipelines_.clear();
+                }
+                refused_pipelines_[refusal_key] = {reply, now};
+              }
+            }
           }
         }
         if (r != kIOReturnSuccess) return r;
@@ -2874,6 +2964,15 @@ class Host {
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
+  // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
+  // bytes plus insertion time, replayed with a fresh seqno and current obj_id until
+  // kRefusalCacheTtl elapses (so transient refusals such as sampler-index exhaustion recover).
+  struct RefusedPipeline {
+    std::vector<uint8_t> reply;
+    std::chrono::steady_clock::time_point at;
+  };
+  static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
+  std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;

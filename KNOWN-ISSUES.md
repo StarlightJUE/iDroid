@@ -83,6 +83,14 @@ Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that 
 | Mali | GPU rendering has been tested on Mali-G715 (Pixel 9a and Pixel 9 Pro XL), Mali-G2 Ultra NX (Dimensity 9600 Pro), and Mali-G925-Immortalis (Xiaomi 15S Pro), or through Mesa PanVK on `mali_kbase` (`scripts/build-gpu.sh panvk`, [docs/gpu/mediatek-mali-panvk.md](docs/gpu/mediatek-mali-panvk.md)) on Valhall v10+ CSF GPUs whose vendor driver is below the floor (such as Mali-G610 `r32p1`). Drivers without `VK_EXT_robustness2::nullDescriptor` use guarded texture accesses (#103, #541). Drivers missing other required features such as `logicOp` or `dualSrcBlend` still use the CPU on the vendor driver (#28). |
 | PowerVR | Supported on the C-Series (driver 26.1, tested on the Pixel 11 Pro XL): `shaderOutputViewportIndex` is optional (#21) and `BGRA8Unorm` storage goes through an RGBA8 view (#121). A screen opened for the first time can still stall while the driver compiles its pipelines; the pipeline cache (#22) spares the next time. Tracked in #16. |
 
+One PowerVR D-Series limitation is known and accepted (#663): a shader that takes a derivative
+(or an implicit texture LOD) of a color it fetched from the framebuffer can draw a wrong pixel
+along a triangle's edge. Such a device reports `shaderTileImageReadFromHelperInvocation` false,
+so the on-chip tile read (`VK_EXT_shader_tile_image`) returns Vulkan's *poison* in an edge's
+helper lane, where the slower sampled path would read the correct texel. A plain
+`[[color(n)]]` fetch that does not feed a derivative is unaffected; the fault needs that
+narrow shader shape and a triangle edge in the same pixel.
+
 That is the case when the guide's "Graphics" item says the GPU cannot draw for iOS. To ask for a
 GPU, give its tracking issue a 👍 or write in
 [Discussions](https://github.com/tiann/iDroid/discussions/categories/ideas), rather than opening
