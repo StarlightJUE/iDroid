@@ -49,6 +49,7 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
+        NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) return State.RUNNING;
         synchronized (bootLock) {
@@ -73,10 +74,17 @@ final class Kernel {
         cmd.add(TorchLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        boolean phone = Device.current(c).ios();  // an iPad's window server is the phone's
+        Device device = Device.current(c);
+        if (device == Device.MAC) {
+            int[] geom = Device.macPanelGeometry(c);
+            cmd.add("--panel");
+            cmd.add(geom[0] + "x" + geom[1] + "@" + geom[2]);
+            cmd.add("--touch-rotate");
+            cmd.add("0");
+        }
         java.util.List<String> gpu = Gpu.start(c, home);
         cmd.addAll(gpu);
-        if (phone && gpu.isEmpty()) {
+        if (device.ios() && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It

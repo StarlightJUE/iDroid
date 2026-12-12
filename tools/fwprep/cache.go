@@ -397,6 +397,7 @@ var watchCodePatches = []codePatch{
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
+	"c208f2eb29b03d9eba5645fd90e37b16": {}, // macOS 27.2.1 (26B131): no iOS QuartzCore patches
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.

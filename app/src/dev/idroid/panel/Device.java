@@ -10,11 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * The devices this app can be: an iPhone, as always, an Apple Watch or an iPad. Each has its
- * own firmware (one build, for one model; tools/fwprep/install.go has the same members) and
- * its own place under files/: the phone's is files/ itself, where it always was, the watch's
- * files/watch/, the iPad's files/pad/. One runs at a time; the settings choose which (the
- * file files/device names it, absent for the phone).
+ * Each device has its own firmware (tools/fwprep/install.go lists the same members).
+ * The iPhone uses files/ itself. Apple Watch, iPad and Mac use files/watch/, files/pad/
+ * and files/mac/ respectively. Settings selects one device at a time and records its
+ * model in files/device, absent for the phone.
  */
 enum Device {
     PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
@@ -43,9 +42,20 @@ enum Device {
                     + "iPad_Fall_2021_27.2.1_24B156_Restore.ipsw",
             11076975641L,
             new String[] {"Firmware/all_flash/DeviceTree.j310ap.im4p", "141-09336-234.dmg.aea", "141-10472-224.dmg.aea"},
-            new long[] {40079L, 2415919104L, 8053063680L},
+            // The ZIP stores 40094 bytes for the tree. fwprep checks its 40079 bytes after inflation.
+            new long[] {40094L, 2415919104L, 8053063680L},
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
-            50_000_000_000L, 1488f / 2266f, 1488);
+            50_000_000_000L, 1488f / 2266f, 1488),
+    /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS cryptex. */
+    MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
+            "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
+                    + "UniversalMac_27.2.1_26B131_Restore.ipsw",
+            25595954706L,
+            new String[] {"Firmware/all_flash/DeviceTree.j313ap.im4p", "141-12293-176.dmg.aea", "141-12228-174.dmg.aea"},
+            // The tree inflates to 43208 bytes, the size fwprep checks.
+            new long[] {43125L, 2415919104L, 11274289152L},
+            new long[] {18_000_000_000L, 7_641_786_443L, 2_000_000_000L, 10_000_000L, 300_000_000L},
+            65_000_000_000L, 16f / 9f, 1920);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
     final String model, name, kind, system, version, build;
@@ -95,7 +105,7 @@ enum Device {
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
     boolean ios() {
-        return this != WATCH;
+        return this == PHONE || this == PAD;
     }
 
     /** The device tree's file name (the download keeps the base name). */
@@ -109,6 +119,27 @@ enum Device {
         File d = new File(c.getFilesDir(), subdirectory);
         d.mkdirs();
         return d;
+    }
+
+    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
+    static int[] macPanelGeometry(Context c) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        if (disp != null) disp.getRealMetrics(dm);
+        else dm = c.getResources().getDisplayMetrics();
+        int w = Math.max(dm.widthPixels, dm.heightPixels);
+        int h = Math.min(dm.widthPixels, dm.heightPixels);
+        if (w < 1280 || h < 720) { w = 1920; h = 1080; }
+        // Cap width at 2560 while keeping even dimensions and aspect ratio.
+        if (w > 2560) {
+            h = Math.round(h * (2560f / w));
+            w = 2560;
+        }
+        w &= ~1;
+        h &= ~1;
+        int ppi = dm.densityDpi >= 120 && dm.densityDpi <= 1000 ? dm.densityDpi : 416;
+        return new int[] {w, h, ppi};
     }
 
     /**

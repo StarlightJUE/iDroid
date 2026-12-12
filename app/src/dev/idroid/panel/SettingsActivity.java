@@ -158,21 +158,23 @@ public final class SettingsActivity extends Activity {
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
+        Device current = Device.current(this);
         for (Device d : Device.values()) {
-            boolean now = d == Device.current(this);
+            boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
-        if (Device.current(this) == Device.PHONE) {
-            row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail), v -> InstallActivity.pick(this));
+        if (current.ios()) {
+            row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
+                    v -> InstallActivity.pick(this));
         }
-        if (Device.current(this) == Device.PHONE && MainActivity.hasPip(this)) {
+        if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             row(g, getString(R.string.settings_pip), getString(on ? R.string.settings_pip_on : R.string.settings_pip_off),
                     v -> { prefs.edit().putBoolean(MainActivity.PIP, !on).apply(); render(); });
         }
-        if (Device.current(this) == Device.WATCH) {
+        if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
             row(g, getString(R.string.settings_watch_charger),

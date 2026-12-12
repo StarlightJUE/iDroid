@@ -107,6 +107,9 @@ func TestDNSJob(t *testing.T) {
 		if installed && job["MachServices"].(map[string]any)[service] != true {
 			t.Fatal("bridge did not claim DNS-SD")
 		}
+		if installed && (job["RunAtLoad"] != true || job["KeepAlive"] != true) {
+			t.Fatalf("bridge does not start with the system: %#v", job)
+		}
 	}
 }
 

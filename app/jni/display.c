@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  // cpu_set_t / sched_setaffinity below
+#endif
 
 // The app's end of the display link (kernel/display_link.h): the panel's pictures arrive as
 // AHardwareBuffers the GPU drew into, and each becomes the buffer of a layer over the panel's
@@ -10,9 +13,11 @@
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
@@ -20,6 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -78,6 +86,53 @@ static JavaVM* g_vm;
 static jclass g_display_link;
 static jmethodID g_on_frame_size;
 
+
+// Android ADPF (API 33+ / 35+): resolved dynamically so this library still loads on Android 10+.
+typedef struct APerformanceHintManager APerformanceHintManager;
+typedef struct APerformanceHintSession APerformanceHintSession;
+static APerformanceHintManager* (*g_hint_mgr)(void);
+static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
+static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
+static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
+static APerformanceHintSession* g_hint_session;
+static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
+static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
+
+static int64_t mono_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void hint_init_for_tid(int32_t tid) {
+  static int looked;
+  if (!looked) {
+    looked = 1;
+    g_hint_mgr = (APerformanceHintManager* (*)(void))dlsym(RTLD_DEFAULT, "APerformanceHint_getManager");
+    g_hint_create = (APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_createSession");
+    g_hint_update_target = (int (*)(APerformanceHintSession*, int64_t))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
+    g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
+  }
+  if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
+  APerformanceHintManager* mgr = g_hint_mgr();
+  if (!mgr) return;
+  int64_t target = g_rate > 10.0f ? (int64_t)(1000000000.0 / g_rate) : g_hint_target_ns;
+  g_hint_target_ns = target;
+  g_hint_session = g_hint_create(mgr, &tid, 1, target);
+  if (g_hint_session) {
+    g_hint_applied_ns = target;
+    LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
+  }
+}
+
+// This revision uses the Android 13+ work-duration session API and omits the
+// Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
+// The layer's frame rate goes with the next transaction where it changed (g_lock held).
+// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
+// iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
   static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
@@ -400,6 +455,7 @@ static void serve(int fd) {
         if (fence >= 0) close(fence);
         break;
       }
+      int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
@@ -415,6 +471,22 @@ static void serve(int fd) {
         uint32_t generation = g_generation;
         pthread_mutex_unlock(&g_lock);
         release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
+      }
+      // ADPF, every call of it made here on the listener: it created the session, it retargets
+      // the panel's rate, and it reports the work this frame took (the copy's apply, or the
+      // release handed off). Android 13's updateTargetWorkDuration clears the same sample
+      // vectors that reportActualWorkDuration appends to (native/android/performance_hint.cpp),
+      // so a setter calling in from the panel's thread would race this one.
+      int64_t want;
+      pthread_mutex_lock(&g_lock);
+      want = g_hint_target_ns;
+      pthread_mutex_unlock(&g_lock);
+      if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
+          g_hint_update_target(g_hint_session, want) == 0)
+        g_hint_applied_ns = want;
+      if (g_hint_session && g_hint_report_work) {
+        int64_t dt = mono_ns() - t0;
+        if (dt > 0) g_hint_report_work(g_hint_session, dt);
       }
       if (resized) tell_frame_size();
     } else {
@@ -450,8 +522,71 @@ static void serve(int fd) {
   LOGI("display link: the host is gone");
 }
 
+// Pins the calling thread to the performance clusters (every cpufreq policy faster than
+// the slowest by 10%), when there are at least four of those CPUs; a homogeneous host is
+// left alone. The mask is intersected with the thread's inherited affinity.
+static void pin_to_perf_cores(void) {
+  struct { long khz; cpu_set_t mask; } pols[16];
+  int npol = 0;
+  long min_khz = 0, max_khz = 0;
+  DIR* d = opendir("/sys/devices/system/cpu/cpufreq");
+  if (!d) return;
+  struct dirent* e;
+  while ((e = readdir(d)) != NULL && npol < 16) {
+    if (strncmp(e->d_name, "policy", 6) != 0) continue;
+    char path[256], buf[256];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+    FILE* f = fopen(path, "r");
+    if (!f) continue;
+    long khz = 0;
+    if (fscanf(f, "%ld", &khz) != 1) khz = 0;
+    fclose(f);
+    if (khz <= 0) continue;
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
+    f = fopen(path, "r");
+    if (!f) continue;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    pols[npol].khz = khz;
+    CPU_ZERO(&pols[npol].mask);
+    const char* p = buf;
+    while (*p) {
+      while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+      if (!*p) break;
+      char* end = NULL;
+      long a = strtol(p, &end, 10);
+      if (end == p) break;
+      p = end;
+      long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+      if (end > p) p = end;
+      for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) CPU_SET((int)c, &pols[npol].mask);
+    }
+    if (CPU_COUNT(&pols[npol].mask) == 0) continue;
+    if (min_khz == 0 || khz < min_khz) min_khz = khz;
+    if (khz > max_khz) max_khz = khz;
+    ++npol;
+  }
+  closedir(d);
+  if (npol < 2 || max_khz <= min_khz + min_khz / 10) return;
+  cpu_set_t want;
+  CPU_ZERO(&want);
+  for (int i = 0; i < npol; ++i)
+    if (pols[i].khz > min_khz + min_khz / 20) CPU_OR(&want, &want, &pols[i].mask);
+  if (CPU_COUNT(&want) < 4) return;
+  cpu_set_t cur, eff;
+  if (sched_getaffinity(0, sizeof cur, &cur) != 0) return;
+  CPU_AND(&eff, &want, &cur);
+  if (CPU_COUNT(&eff) > 0) sched_setaffinity(0, sizeof eff, &eff);
+}
+
 static void* listen_main(void* arg) {
   (void)arg;
+  setpriority(PRIO_PROCESS, 0, -8);
+  pin_to_perf_cores();
+  pthread_mutex_lock(&g_lock);
+  hint_init_for_tid((int32_t)syscall(SYS_gettid));
+  pthread_mutex_unlock(&g_lock);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
   const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
@@ -530,6 +665,9 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
+  // Only recorded here: the listener applies a changed target before the next frame it
+  // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
+  if (hz > 10.0f) g_hint_target_ns = (int64_t)(1000000000.0 / hz);
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);

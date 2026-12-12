@@ -66,7 +66,10 @@ struct Msg {
   uint8_t* body;
   uint32_t body_len;
   int32_t sender_pid;
-  uint32_t sender_uid, sender_gid;  // effective, at send time
+  uint32_t sender_uid, sender_gid;    // effective, at send time
+  uint32_t sender_ruid, sender_rgid;  // real, at send time
+  int32_t sender_auid;                // audit user id at send time
+  int32_t sender_asid;                // audit session id at send time
 };
 
 struct NotifyRef {
@@ -1036,6 +1039,10 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   m->sender_pid = g->tasks[g_task].pid;
   m->sender_uid = proc::cred().euid;
   m->sender_gid = proc::cred().egid;
+  m->sender_ruid = proc::cred().ruid;
+  m->sender_rgid = proc::cred().rgid;
+  m->sender_asid = proc::asid();
+  m->sender_auid = trap::audit_auid_of(m->sender_asid);
   uint32_t local_disp = (bits >> 8) & 0x1F;
   if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
     shm::free(m);
@@ -1272,8 +1279,10 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   uint32_t tsize = trailer_size(options);
   memcpy(tr + 4, &tsize, 4);
   memcpy(tr + 8, &meta.seqno, 4);
-  int32_t uid = static_cast<int32_t>(m->sender_uid), gid = static_cast<int32_t>(m->sender_gid);
-  int32_t audit[8] = {-1, uid, gid, uid, gid, m->sender_pid, m->sender_pid, 1};
+  int32_t euid = static_cast<int32_t>(m->sender_uid), egid = static_cast<int32_t>(m->sender_gid);
+  int32_t ruid = static_cast<int32_t>(m->sender_ruid), rgid = static_cast<int32_t>(m->sender_rgid);
+  int32_t asid = m->sender_asid ? m->sender_asid : 100000;
+  int32_t audit[8] = {m->sender_auid, euid, egid, ruid, rgid, m->sender_pid, asid, 1};
   memcpy(tr + 20, audit, 32);
   memcpy(tr + 52, &meta.context, 8);
   memcpy(out + meta.size, tr, tsize);
@@ -1615,10 +1624,10 @@ void become_task(int t) {
   g_timers_all = false;
 }
 
-void task_destroy(int t) {
+void task_destroy(int t, int32_t pid) {
   IpcHold h;
   Task& tk = g->tasks[t];
-  if (!tk.used) return;
+  if (!tk.used || tk.pid != pid) return;
   Entry* tbl = names(t);
   uint32_t hi = tk.name_hi;
   if (hi > kMaxNames) hi = kMaxNames;
@@ -1669,6 +1678,7 @@ void task_destroy(int t) {
   tk.owned = 0;
   kill_port(tk.task_port);
   tk.used = false;
+  memobj::task_gone(t);
 }
 
 int32_t pid_of_task(int t) {
@@ -2520,6 +2530,9 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   }
   m->sender_pid = 0;
   m->sender_uid = m->sender_gid = 0;
+  m->sender_ruid = m->sender_rgid = 0;
+  m->sender_auid = -1;
+  m->sender_asid = 100000;
   m->dest_right = right;
   if (notifier) {
     m->descs[0].port = notifier;

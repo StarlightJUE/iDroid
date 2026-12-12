@@ -493,7 +493,7 @@ int32_t open(uint32_t type) {
     g_opens++;
     return 0;
   }
-  if ((type & 0xffff) == kIOGPUDeviceClient) return 0;
+  if ((type & 0xffff) == kIOGPUDeviceClient || (type & 0xffff) == 5) return 0;
   return kIOReturnUnsupported;
 }
 

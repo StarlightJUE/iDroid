@@ -17,11 +17,8 @@ else
   SDK="$HOME/dev/env/android-sdk"
 fi
 BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
-if [ -f "$SDK/platforms/android-36/android.jar" ]; then
-  JAR="$SDK/platforms/android-36/android.jar"
-else
-  JAR="$SDK/platforms/$(ls "$SDK/platforms" | sort -V | tail -1)/android.jar"
-fi
+JAR="$SDK/platforms/android-36/android.jar"
+[ -f "$JAR" ] || JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
 O=build/apk
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
@@ -56,20 +53,31 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
 # the app puts into the root (app/src/.../Gpu.java).
-if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bundle ]; then
+if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.bundle ] || [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; }; then
   STRIP="$(dirname "$CC")/llvm-strip"
   "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
-  mkdir -p "$O/assets/gpu"
-  cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
+  GPU_ASSETS=""
+  if [ -d build/gpu/bundle/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu"
+    cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
+    GPU_ASSETS="$GPU_ASSETS assets/gpu"
+  fi
   # The watch's (build-gpu.sh bundle), where it is built.
   if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then
     mkdir -p "$O/assets/gpu-watch"
     cp -R build/gpu/bundle-watch/reims-graphics.bundle "$O/assets/gpu-watch/"
+    GPU_ASSETS="$GPU_ASSETS assets/gpu-watch"
+  fi
+  # macOS Metal bundle (Contents/MacOS layout), where it is built.
+  if [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu-mac"
+    cp -R build/gpu/bundle-mac/reims-graphics.bundle "$O/assets/gpu-mac/"
+    GPU_ASSETS="$GPU_ASSETS assets/gpu-mac"
   fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu $([ -d assets/gpu-watch ] && echo assets/gpu-watch))
+    lib/arm64-v8a/libreims_vgpu_compile.so $GPU_ASSETS)
   # Custom Vulkan drivers and what loads them (scripts/build-gpu.sh driver / panvk), which
   # the host takes where the device's own driver is below the floor (app/src/.../Gpu.java),
   # with their licenses.
@@ -78,7 +86,7 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
     DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
     (cd "$O" && zip -q base.apk $DRIVER_LIBS)
   else
-    echo "build-apk.sh: no build/gpu/driver: no Turnip where the device's driver is below the floor"
+    echo "build-apk.sh: no build/gpu/driver: no Turnip/PanVK where the device's driver is below the floor"
   fi
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"

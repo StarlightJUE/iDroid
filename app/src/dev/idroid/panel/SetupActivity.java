@@ -97,6 +97,7 @@ public final class SetupActivity extends Activity {
         if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
         else if (DownloadService.running()) step = Step.FIRMWARE;
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
+        else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
@@ -526,7 +527,8 @@ public final class SetupActivity extends Activity {
 
     private void firstBoot() {
         title.setText(words(getText(R.string.first_boot_title)));
-        text(body, getText(R.string.first_boot_body), 16, WHITE);
+        boolean mac = Device.current(this) == Device.MAC;
+        text(body, getText(mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
         boolean firmware = Kernel.hasFirmware(this);
         if (!firmware) text(body, getString(R.string.first_boot_no_firmware), 15, RED);
         next.setText(words(getText(R.string.first_boot_start)));

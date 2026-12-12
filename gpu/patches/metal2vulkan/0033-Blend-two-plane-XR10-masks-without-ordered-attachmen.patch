@@ -119,15 +119,15 @@ index 69d2c1e0d9f53480831dc6427b031b35c3ac6669..01a93f0dad99cf382be939e31b83a0ba
      }
  
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 5269245cf2d8f44cc3795fb87933964fd00ce529..e66d37020eddd6b312c798f19b15592223439d17 100644
+index dd93cfd5d4bdea6521428b3b0a4050b315fb4b18..074052a42933be7bfbee78f1bf9d222a150f6855 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2426;
-+pub const SEMANTICS_VERSION: u32 = 2428;
+-pub const SEMANTICS_VERSION: u32 = 2432;
++pub const SEMANTICS_VERSION: u32 = 2433;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -297,7 +297,7 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..4c3d760566589816ec460ac0d5d5ab83
              .expect_err("unordered device must refuse shader blend");
          assert!(
 diff --git a/docs/API.md b/docs/API.md
-index f7dca0e73b2ff382b5b67ab8b9a4b5fa700dffed..ccdb688411845c42d49b5dafe04e583886fd3d41 100644
+index 2b1016ad68a6daf9f4630cba855d54e2e3c563c7..b8684b3b9de4cdc812ca1c49a29c8891d4dbbf0f 100644
 --- a/docs/API.md
 +++ b/docs/API.md
 @@ -1100,16 +1100,20 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
@@ -325,7 +325,7 @@ index f7dca0e73b2ff382b5b67ab8b9a4b5fa700dffed..ccdb688411845c42d49b5dafe04e5838
    `maxColorAttachments` (`Unsupported{InterfaceComponents}` naming the limit). A write the
    function would compute over its own read of the attachment, where no Vulkan blend or write mask
    gives Metal's, is not built (`Unsupported{FramebufferFetch}`, not implemented, on every device):
-@@ -2468,7 +2472,9 @@ category, and says what makes an operation carry the note and what may differ. E
+@@ -2482,7 +2486,9 @@ category, and says what makes an operation carry the note and what may differ. E
    destination factor Vulkan reads from a second output where Metal's value of it can leave
    `[0, 1]`, decided from the blend's factors and operations at the corners of the source's range.
    Vulkan clamps both to `[0, 1]`, so a source outside the window stores a code up to 386 from

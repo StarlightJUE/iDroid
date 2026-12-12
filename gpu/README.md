@@ -296,6 +296,13 @@ direct non-coherent imports so escaped GPU-address-only accesses receive submiss
 and completion invalidate without CPU copy-in. All other platforms and drivers keep the
 `HOST_COHERENT`-only requirement and copy fallback.
 
+`logicOp` and `dualSrcBlend` are optional too (`gpu/patches/metal2vulkan/0034`). A driver
+without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
+the rest of it: the translator still takes `Copy` and `NoOp` without a logic operation, and
+refuses only a pipeline that asks for another logic operation, or whose fragment function
+declares a second colour output (`[[color(0), index(1)]]`), whether or not a blend reads it.
+Only that pipeline fails, not the device.
+
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.

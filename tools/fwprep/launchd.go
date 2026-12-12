@@ -575,11 +575,16 @@ func ownJobs(root string, lds map[string]any) bool {
 	const service = "com.apple.dnssd.service"
 	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	if err == nil && services != nil {
+		// Started with the system, not by its first DNS-SD request: libc's lookups reach
+		// mDNSResponder through its own socket, and resolve only once idroid-dns has published
+		// en0's service with its server (guest/dns/idroid-dns.c).
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
 			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
 			"UserName":         "mobile",
 			"MachServices":     map[string]any{service: true},
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
 		}
 		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
 		delete(services, service)

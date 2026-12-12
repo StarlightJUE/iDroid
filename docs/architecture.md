@@ -207,20 +207,51 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 
 ## Guest networking
 
+Darwin interface ioctls, routing sysctls and IOKit expose an Ethernet interface `en0`
+at the same index (4) as NECP. `kernel/bsd_if.cpp` selects the source address with a
+UDP connect which sends no traffic. The panel writes the default network's IPv4
+addresses, masks, gateways and default route presence to `network-v4` beside the root.
+If the active source is absent (for example on a stacked 464XLAT link), the kernel
+queries Linux for that address and its route. A directly connected default route
+identifies the link itself and has no IPv4 gateway.
+
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:
 
 - Outbound access is enabled by default for every guest app and background service,
   including daemons started before an app is opened.
-- The optional `idroid-dns` daemon answers `Network.framework` address lookups through
-  Android's resolver (IPv4 only). `Network.framework` sees a single interface; network
-  changes are not signalled yet.
+- The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
+  `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
+  `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
+  libc lookup can be the first request.
+- Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
+  in configd's store. Its entitlement allows writes to those two keys. With a gateway,
+  configd can select the primary service. On a direct route, the daemon publishes a
+  supplemental resolver matching the root domain. It checks the link and both keys every
+  10 seconds, including after a configd restart.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
+- A UDP socket bound to `127.0.0.1` at a port below 1024 (which Android does not let an app
+  bind) is a local datagram socket in the boot's shared memory directory (`udp<port>`, beside
+  the root or under `--scratch`), so other apps on the phone cannot reach it, as nothing
+  outside an iPhone reaches its `127.0.0.1`. A UDP socket that sends or connects to such a
+  port becomes one too, even before the port has a server (a datagram for a port with no
+  server is dropped); the guest sees `127.0.0.1` addresses on both ends. Other loopback
+  addresses and ports stay the host's. Such a socket cannot reach the network outside, and
+  only its socket-level options apply. Run `IDROID_TARGET=app scripts/test-guest.sh loopdgram`
+  on Android. Some devices deny the adb shell user filesystem socket binds.
 - WebKit Networking falls back to TCP for HTTPS: IPv4 UDP port 443 attempts via `connectx`
   return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
   implemented in `ikernel`.
+
+To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
+`scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use
+a one-boot launchd job like the one in `scripts/test-audio.sh`, with arguments
+`/usr/local/bin/dnslookup example.com. 20`. The last argument delays the test by
+20 seconds for configd. With network access it should print an IPv4 address and
+`done`. It calls libc first, then checks the local DNS server's empty AAAA answer
+and malformed names. A standalone guest does not run the system daemons.
 
 ## Host links (panel & audio)
 
@@ -254,7 +285,7 @@ the app's network access:
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
-| `guest/dns/` | IPv4 DNS bridge daemon (`idroid-dns`) for `Network.framework` (`scripts/build-dns.sh`) |
+| `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |

@@ -589,6 +589,8 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   }
   // A write into memory that is being made shareable: it waited, and goes again.
   if (sig == SIGSEGV && vm::write_held(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
+  if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   // A write into a write-protected CoW snapshot range: restore writability and retry.
   if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
@@ -614,7 +616,21 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       if (f[0] <= fp) break;
       fp = f[0];
     }
-    if (si->si_code <= 0) kevent::dump_recent();  // sent by kill(1): a state dump was asked for
+    if (si->si_code <= 0) {
+      // Sent by kill(1): dump guest stacks of threads waiting in syscalls and recent kevents.
+      for (auto& slot : g_live) {
+        ThreadHost* lt = slot.load(std::memory_order_acquire);
+        if (!lt) continue;
+        ucontext_t* guc = lt->in_call;
+        if (guc && vm::in_guest(guc->uc_mcontext.pc)) {
+          logf("  guest tid %d pc %#llx lr %#llx", lt->host_tid,
+               (unsigned long long)guc->uc_mcontext.pc,
+               (unsigned long long)guc->uc_mcontext.regs[30]);
+          log_guest_frames(guc->uc_mcontext.regs[29]);
+        }
+      }
+      kevent::dump_recent();
+    }
     signal(sig, SIG_DFL);
     return;
   }

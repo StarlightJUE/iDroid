@@ -15,11 +15,14 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 
 import java.nio.ByteBuffer;
 import java.util.Collections;
@@ -54,6 +57,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * every watch is about as large as the largest is in the hand, and sharp.
      */
     private final boolean watch;
+    private final boolean mac;
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
@@ -64,15 +68,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * to iPadOS, for its own pinches, and takes them again. A phone's panel fills this screen
      * and a watch has its case: neither has this.
      */
-    private final boolean zoomable;
+    private final ZoomButton zoomButton;  // iPad only
     private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
     private boolean zoomTakes = true;  // main thread: two fingers are the view's, not iPadOS's
     private float zoom = 1f;           // guarded by lock
     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
-    private boolean zooming, zoomButtonDown;   // main thread: the gesture under way is the view's, or the button's
+    private boolean zooming;          // main thread: the gesture under way is the view's
     private float zoomFrom, zoomSpan, zoomAtX, zoomAtY;  // main thread: where the gesture began
-    private final RectF zoomButton = new RectF();        // main thread
-    private final Paint zoomPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private Runnable onLayout;
     private final android.graphics.Path outline = new android.graphics.Path();  // guarded by lock
     /**
@@ -94,6 +96,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long READY_AT_LATEST_MS = 120_000;
     /** A watch's system has nothing of ours in it to say so: it is taken to be up this long after it is there. */
     private static final long WATCH_READY_MS = 45_000;
+    /** macOS fades in as soon as WindowServer draws its first frame, or after this fallback. */
+    private static final long MAC_READY_MS = 12_000;
     private final long readyAtLatest;
     /**
      * After iOS's word: frames that stop for QUIET_MS have taken the Apple logo away; ones that
@@ -138,10 +142,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
     private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
-    private final AtomicBoolean exclusionRefreshQueued = new AtomicBoolean();
-    private final Runnable exclusionRefresh = () -> {
-        exclusionRefreshQueued.set(false);
-        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
+    private final AtomicBoolean controlsRefreshQueued = new AtomicBoolean();
+    private final Runnable controlsRefresh = () -> {
+        controlsRefreshQueued.set(false);
+        updateControls();
     };
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -174,10 +178,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     PanelView(Context context) {
         super(context);
         Device device = Device.current(context);
-        defaultAspect = device.aspect;
         watch = device == Device.WATCH;
-        zoomable = device == Device.PAD;
-        readyAtLatest = watch ? WATCH_READY_MS : READY_AT_LATEST_MS;
+        mac = device == Device.MAC;
+        if (mac) {
+            int[] geom = Device.macPanelGeometry(context);
+            defaultAspect = (float) geom[0] / geom[1];
+        } else {
+            defaultAspect = device.aspect;
+        }
+        readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
+        zoomButton = device == Device.PAD ? new ZoomButton(context) : null;
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -228,13 +238,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(right - left, bottom - top);
     }
 
-    /** Refreshes side back-gesture exclusion on the main thread whenever guest visibility changes. */
-    private void refreshGestureExclusion() {
-        if (Build.VERSION.SDK_INT < 29) return;
+    private void updateControls() {
+        if (zoomButton != null) zoomButton.setVisibility(!failed && showsIos() ? VISIBLE : INVISIBLE);
+        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
+    }
+
+    /** Both the zoom button and the gesture exclusion area follow panel visibility on the main thread. */
+    private void refreshControls() {
+        if (zoomButton == null && Build.VERSION.SDK_INT < 29) return;
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            updateGestureExclusion(getWidth(), getHeight());
-        } else if (exclusionRefreshQueued.compareAndSet(false, true)) {
-            post(exclusionRefresh);
+            updateControls();
+        } else if (controlsRefreshQueued.compareAndSet(false, true)) {
+            post(controlsRefresh);
         }
     }
 
@@ -341,7 +356,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         float left = (width - w) / 2, top = (height - h) / 2;
         synchronized (lock) {
-            if (zoomable && zoom > 1f) {
+            if (zoomButton != null && zoom > 1f) {
                 // Larger, about the point the fingers left in the middle; never further than
                 // its own edge, so no side of the view is empty that the panel could fill.
                 w *= zoom;
@@ -400,7 +415,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (waking) {
             waking = false;
-            refreshGestureExclusion();
+            refreshControls();
             link.key(PanelLink.USAGE_POWER, false);
         }
     }
@@ -474,7 +489,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
                     }
                     c.restore();
-                    if (zoomable && !failed && splashStart == 0) drawZoomButton(c);
                 } finally {
                     getHolder().unlockCanvasAndPost(c);
                 }
@@ -483,48 +497,71 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // A failure shows nothing of the GPU's own layer, whatever the link says it has
             // ready: the reason is the screen.
             DisplayLink.alpha(this, failed ? 0 : alpha);
-            refreshGestureExclusion();
+            refreshControls();
         }
     }
 
-    /** The corner's button: a lens, lit while two fingers are the view's. */
-    private void drawZoomButton(Canvas c) {
+    /** The GPU draws above the SurfaceView canvas. Keep the button in the window above both. */
+    View withZoomButton() {
+        FrameLayout all = new FrameLayout(getContext());
+        // The view that got the first finger keeps the whole gesture, even over the button.
+        all.setMotionEventSplittingEnabled(false);
+        all.addView(this);
         float d = getResources().getDisplayMetrics().density;
-        float size = ZOOM_BUTTON_DP * d, margin = ZOOM_BUTTON_MARGIN_DP * d;
-        zoomButton.set(margin, getHeight() - margin - size, margin + size, getHeight() - margin);
-        float x = zoomButton.centerX(), y = zoomButton.centerY(), r = size / 2;
-        zoomPaint.setStyle(Paint.Style.FILL);
-        zoomPaint.setColor(zoomButtonDown ? 0xCC3A3A3C : 0xAA1C1C1E);
-        c.drawCircle(x, y, r, zoomPaint);
-        zoomPaint.setStyle(Paint.Style.STROKE);
-        zoomPaint.setStrokeWidth(1.8f * d);
-        zoomPaint.setStrokeCap(Paint.Cap.ROUND);
-        zoomPaint.setColor(zoomTakes ? 0xFFFFFFFF : 0xFF8E8E93);
-        float lens = r * 0.34f, cx = x - r * 0.08f, cy = y - r * 0.08f;
-        c.drawCircle(cx, cy, lens, zoomPaint);
-        float k = 0.7071f;
-        c.drawLine(cx + lens * k, cy + lens * k, cx + lens * k + r * 0.3f, cy + lens * k + r * 0.3f, zoomPaint);
-        c.drawLine(cx - lens * 0.5f, cy, cx + lens * 0.5f, cy, zoomPaint);
-        if (zoomTakes) c.drawLine(cx, cy - lens * 0.5f, cx, cy + lens * 0.5f, zoomPaint);
+        int size = Math.round(ZOOM_BUTTON_DP * d);
+        FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(size, size, Gravity.BOTTOM | Gravity.LEFT);
+        layout.leftMargin = layout.bottomMargin = Math.round(ZOOM_BUTTON_MARGIN_DP * d);
+        all.addView(zoomButton, layout);
+        return all;
+    }
+
+    private final class ZoomButton extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        ZoomButton(Context context) {
+            super(context);
+            setVisibility(INVISIBLE);
+            setContentDescription(context.getString(R.string.pad_zoom_guest));
+            setOnClickListener(v -> {
+                zoomTakes = !zoomTakes;
+                setContentDescription(context.getString(zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
+                invalidate();
+            });
+        }
+
+        @Override
+        protected void drawableStateChanged() {
+            super.drawableStateChanged();
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float d = getResources().getDisplayMetrics().density;
+            float x = getWidth() / 2f, y = getHeight() / 2f, r = Math.min(x, y);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(isPressed() ? 0xCC3A3A3C : 0xAA1C1C1E);
+            c.drawCircle(x, y, r, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.8f * d);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setColor(zoomTakes ? 0xFFFFFFFF : 0xFF8E8E93);
+            float lens = r * 0.34f, cx = x - r * 0.08f, cy = y - r * 0.08f;
+            c.drawCircle(cx, cy, lens, paint);
+            float k = 0.7071f;
+            c.drawLine(cx + lens * k, cy + lens * k, cx + lens * k + r * 0.3f, cy + lens * k + r * 0.3f, paint);
+            c.drawLine(cx - lens * 0.5f, cy, cx + lens * 0.5f, cy, paint);
+            if (zoomTakes) c.drawLine(cx, cy - lens * 0.5f, cx, cy + lens * 0.5f, paint);
+        }
     }
 
     /**
-     * Two fingers that are the view's (class comment on zoomable): the panel grows by how far
+     * Two fingers that are the view's: the panel grows by how far
      * they part and goes where they go, the point of it that was between them staying between
      * them. True while the gesture is the view's: iOS sees none of it.
      */
     private boolean zoomTouch(MotionEvent e) {
         int action = e.getActionMasked();
-        if (zoomButtonDown || (action == MotionEvent.ACTION_DOWN && zoomButton.contains(e.getX(), e.getY()))) {
-            if (action == MotionEvent.ACTION_DOWN) {
-                zoomButtonDown = true;
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                if (action == MotionEvent.ACTION_UP && zoomButton.contains(e.getX(), e.getY())) zoomTakes = !zoomTakes;
-                zoomButtonDown = false;
-            }
-            draw();
-            return true;
-        }
         if (!zoomTakes) return false;
         if (!zooming) {
             if (action != MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() != 2) return false;
@@ -654,6 +691,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
+        if (mac) return connected && (DisplayLink.frames() + linkFrames > 0 || now - connectedAt >= readyAtLatest);
         return connected && (ready || now - connectedAt >= readyAtLatest);
     }
 
@@ -720,7 +758,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         panelOn = on;
         placeLayer();
         draw();
-        refreshGestureExclusion();
+        refreshControls();
     }
 
     /**
@@ -769,7 +807,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
         draw();
         post(this::keepMoving);
-        refreshGestureExclusion();
+        refreshControls();
     }
 
     /** Whether iOS's Home Screen is up, its boot screen gone (HomeReady). Any thread. */
@@ -788,7 +826,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         draw();
         post(this::keepMoving);
-        refreshGestureExclusion();
+        refreshControls();
     }
 
     // ---- touches ----
@@ -825,6 +863,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * (the Home indicator's, the status bar's) on any phone's screen.
      */
     private float atRim(float py) {
+        if (mac) return py;
         android.util.DisplayMetrics m = getResources().getDisplayMetrics();
         float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;  // some report no ydpi
         float band = RIM_MM / 25.4f * dpi;
@@ -832,8 +871,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // An iPad's panel ends in the middle of this screen, with nothing of the glass's
             // edge about it: a finger comes down there where it is, on the Dock, and only an
             // edge of the panel that is this screen's own (the panel made larger) is a rim.
-            boolean bottomRim = !zoomable || screen.bottom >= getHeight() - band;
-            boolean topRim = !zoomable || screen.top <= band;
+            boolean bottomRim = zoomButton == null || screen.bottom >= getHeight() - band;
+            boolean topRim = zoomButton == null || screen.top <= band;
             if (bottomRim && py >= screen.bottom - band) return screen.bottom;
             if (topRim && py <= screen.top + band) return screen.top;
             return py;
@@ -1015,18 +1054,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // side button, held for as long as the finger is down, and iOS sees no touch of it.
         if (action == MotionEvent.ACTION_DOWN && !panelOn) {
             waking = true;
-            refreshGestureExclusion();
+            refreshControls();
             link.key(PanelLink.USAGE_POWER, true);
         }
         if (waking) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 waking = false;
-                refreshGestureExclusion();
+                refreshControls();
                 link.key(PanelLink.USAGE_POWER, false);
             }
             return true;
         }
-        if (zoomable && zoomTouch(e)) return true;
+        if (zoomButton != null && zoomTouch(e)) return true;
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {

@@ -71,17 +71,21 @@ struct Proc {
   bool exited;
   int32_t pid;
   int32_t ppid;
+  int32_t pgid;
+  int32_t sid;
   int32_t host_pid;
+  int32_t host_pgid;
   int32_t task;
   int32_t status;
   int32_t suspend_count;          // > 0: held before entering guest code
   std::atomic<uint32_t> suspend_seq;
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
-  char path[256];
+  char path[512];
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
+  int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   char container[512];            // sandbox data container path, if containerized
@@ -101,6 +105,29 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// Under the process lock, claim the task once. The IPC slot and the process
+// table entry have independent lifetimes. Destroy the task after unlocking.
+int take_task(Proc& p) {
+  if (p.task_gone) return -1;
+  p.task_gone = true;
+  return p.task;
+}
+
+// A failed fork (host == 0), or a child reaped after a failed spawn. A watcher
+// or a concurrent wait4 may already have retired the task or the process.
+void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
+  int task;
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[pslot];
+    if (!p.used || p.pid != pid || p.host_pid != host || p.task != slot) return;
+    p.exited = true;
+    p.used = false;
+    task = take_task(p);
+  }
+  if (task >= 0) ipc::task_destroy(task, pid);
+}
 
 // p_comm as XNU sets it at exec: the last component of the full path, before `path` may
 // cut it off.
@@ -212,7 +239,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "fileports"};
+const char* const kSlotNames[8] = {"personas", "fileports", "audit"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -231,13 +258,18 @@ void init_first(int32_t pid) {
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
+  shared_slot("audit", 16 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
   p.ppid = 0;
+  p.pgid = pid;
+  p.sid = pid;
   p.host_pid = getpid();
+  p.host_pgid = static_cast<int32_t>(getpgrp());
   p.task = 0;
   p.persona = kNoPersona;
+  p.asid = 100000;
   g_self = 0;
 }
 
@@ -349,7 +381,8 @@ void on_exit(int status) {
   }
   shm::wake_all(&g->events);
   torch::on_process_exit();
-  ipc::task_destroy(self().task);
+  ipc::task_destroy(self().task, self().pid);
+  shm::Hold h(g->lock);
   self().task_gone = true;
 }
 
@@ -509,7 +542,7 @@ void shed_under_pressure() {
 // then tells the guest, which reaps them) and ends their tasks. Returns whether this
 // process has children that run.
 bool poll_children() {
-  struct Child { int slot; pid_t host; };
+  struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
   int n = 0;
   {
@@ -517,7 +550,7 @@ bool poll_children() {
     for (int k = 0; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
       if (!p.used || p.exited || p.ppid != self().pid || p.host_pid <= 0) continue;
-      kids[n++] = {k, p.host_pid};
+      kids[n++] = {k, p.host_pid, p.pid};
     }
   }
   bool running = false;
@@ -532,16 +565,16 @@ bool poll_children() {
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
-      if (!p.used || p.exited || p.host_pid != kids[i].host) continue;  // said so itself meanwhile
+      if (!p.used || p.exited || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
       // It ended without saying so: by a signal of the host's (the guest's own faults and
       // exits are reported by the process itself).
       logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       p.exited = true;
-      if (!p.task_gone) { task = p.task; p.task_gone = true; }
+      task = take_task(p);
     }
-    if (task >= 0) ipc::task_destroy(task);
+    if (task >= 0) ipc::task_destroy(task, kids[i].pid);
     torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
   }
@@ -559,7 +592,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 
   short flags = 0;
   uint64_t fa = 0, pa = 0;
+  uint32_t sigdefault = 0;
   uint32_t sigmask = 0;
+  int32_t spawn_pgroup = 0;
   uint32_t persona[4] = {};
   bool have_persona = false;
   bool spawn_sandbox = false;
@@ -612,12 +647,42 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
            persona[2], persona[3]);
     }
     if (attr) {
+      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
       memcpy(&flags, reinterpret_cast<void*>(attr), 2);
+      memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
       memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
+      memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
     }
   }
   (void)sigmask;
   bool setexec = flags & 0x40;
+  const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
+  if (want_setpgroup) {
+    if (spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
+    if (setexec) {
+      // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
+      // Check before changing credentials, ports or files, and never enter the new image.
+      if (proc::setpgid(0, spawn_pgroup).err) trap::guest_crashed(SIGKILL);
+    } else if (spawn_pgroup > 0) {
+      shm::Hold h(g->lock);
+      int32_t self_sid = self().sid ? self().sid : kProcessGroup;
+      bool found = false;
+      for (const auto& p : g->procs) {
+        if (p.used && !p.exited && p.pgid == spawn_pgroup &&
+            (p.sid ? p.sid : kProcessGroup) == self_sid && p.host_pgid > 0) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        Proc* leader = by_pid(spawn_pgroup);
+        if (leader && !leader->exited &&
+            (leader->sid ? leader->sid : kProcessGroup) == self_sid && leader->host_pid > 0)
+          found = true;
+      }
+      if (!found) return trap::Sys::fail(d::EPERM_);
+    }
+  }
   char** argv = copy_strings(a[3]);
   const char* added[17];
   const int nadded = guest_env(gpath, added);
@@ -671,8 +736,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.used = true;
     p.pid = pid;
     p.ppid = self().pid;
+    p.pgid = self().pgid ? self().pgid : kProcessGroup;
+    p.sid = self().sid ? self().sid : kProcessGroup;
+    p.host_pgid = self().host_pgid;
     p.cred = self().cred;
     p.persona = self().persona;
+    p.asid = self().asid ? self().asid : 100000;
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -698,25 +767,52 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&which, act + 20, 4);
       ILOG(kLoad, "posix_spawn %s: port action type %d port %#x which %d", gpath, type, port, which);
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
-      else if (type == 4) ipc::registered_set(slot, which, port);       // PSPA_REGISTERED_PORTS
+      else if (type == 2) {                                             // PSPA_AU_SESSION
+        uint64_t asid = 0;
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
+          shm::Hold h(g->lock);
+          g->procs[pslot].asid = static_cast<int32_t>(asid);
+        }
+      } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
   }
 
-  pid_t host = setexec ? 0 : fork_guest();
-  if (host < 0) return trap::Sys::fail(d::err(errno));
-  if (host > 0) {
-    {
-      shm::Hold h(g->lock);
-      g->procs[pslot].host_pid = host;
-    }
-    if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
+  auto finish = [&](trap::Sys result) {
     for (char** s = argv; *s; ++s) free(*s);
     for (char** s = envp; *s; ++s) free(*s);
     free(argv);
     free(envp);
+    return result;
+  };
+  pid_t host = setexec ? 0 : fork_guest();
+  if (host < 0) {
+    int e = errno;
+    discard_child(pslot, slot, pid, 0);
+    return finish(trap::Sys::fail(d::err(e)));
+  }
+  if (host > 0) {
+    {
+      shm::Hold h(g->lock);
+      Proc& p = g->procs[pslot];
+      if (p.used && p.pid == pid) p.host_pid = host;
+    }
+    if (want_setpgroup) {
+      trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
+      if (pr.err) {
+        int32_t want_pgid = spawn_pgroup ? spawn_pgroup : pid;
+        if (proc::pgid_of(pid) != want_pgid) {
+          ::kill(host, SIGKILL);
+          int st = 0;
+          while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
+          discard_child(pslot, slot, pid, host);
+          return finish(pr);
+        }
+      }
+    }
+    if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
-    return trap::Sys::ok();
+    return finish(trap::Sys::ok());
   }
 
   // Child (or exec in place).
@@ -774,7 +870,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd) close(fd);
   }
-  if (flags & 0x400) setsid();  // SETSID
+  if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
+  else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
+  if (flags & 0x04) {  // POSIX_SPAWN_SETSIGDEF: reset forwarded signals to SIG_DFL
+    for (int dsig : {13 /*SIGPIPE*/, 18 /*SIGTSTP*/, 21 /*SIGTTIN*/, 22 /*SIGTTOU*/}) {
+      if (sigdefault & (1u << (dsig - 1))) signal(darwin_signal_to_linux(dsig), SIG_DFL);
+    }
+  }
   if (setexec) note_exec();
   exec_image(gpath, argv, envp);
 }
@@ -798,8 +900,12 @@ trap::Sys fork() {
     p.used = true;
     p.pid = pid;
     p.ppid = self().pid;
+    p.pgid = self().pgid ? self().pgid : kProcessGroup;
+    p.sid = self().sid ? self().sid : kProcessGroup;
+    p.host_pgid = self().host_pgid;
     p.cred = self().cred;
     p.persona = self().persona;
+    p.asid = self().asid ? self().asid : 100000;
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -811,13 +917,13 @@ trap::Sys fork() {
   pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
-    shm::Hold h(g->lock);
-    g->procs[pslot].used = false;
+    discard_child(pslot, slot, pid, 0);
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
     shm::Hold h(g->lock);
-    g->procs[pslot].host_pid = host;
+    Proc& p = g->procs[pslot];
+    if (p.used && p.pid == pid) p.host_pid = host;
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
@@ -921,8 +1027,24 @@ uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return kNoPersona;
-  if (p->persona == kNoPersona && !identity::ios()) return kSystemPersona;
+  if (p->persona == kNoPersona && identity::watch()) return kSystemPersona;
   return p->persona;
+}
+
+int32_t asid() {
+  int32_t v = self().asid;
+  return v ? v : 100000;
+}
+
+void set_asid(int32_t id) {
+  shm::Hold h(g->lock);
+  self().asid = id ? id : 100000;
+}
+
+int32_t asid_of_pid(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return (p && p->asid) ? p->asid : 100000;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {
@@ -945,6 +1067,108 @@ int32_t host_pid_of(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p ? p->host_pid : -1;
+}
+
+trap::Sys setsid() {
+  pid_t r = ::setsid();
+  if (r < 0) {
+    // Allow best-effort fallback only when the first guest process (pid 1) inherited host
+    // process-group leadership from its launcher; real forked children get POSIX EPERM if
+    // already a process group leader.
+    shm::Hold h(g->lock);
+    if (self().pid != 1 && self().pgid == self().pid) return trap::Sys::fail(d::EPERM_);
+    self().sid = self().pid;
+    self().pgid = self().pid;
+    self().host_pgid = static_cast<int32_t>(::getpgrp());
+    return trap::Sys::ok(static_cast<uint64_t>(self().pid));
+  }
+  shm::Hold h(g->lock);
+  self().sid = self().pid;
+  self().pgid = self().pid;
+  self().host_pgid = static_cast<int32_t>(r);
+  return trap::Sys::ok(static_cast<uint64_t>(self().pid));
+}
+
+trap::Sys getsid(int32_t gpid) {
+  if (gpid < 0) return trap::Sys::fail(d::EINVAL_);
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(gpid ? gpid : self().pid);
+  if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
+  return trap::Sys::ok(static_cast<uint64_t>(p->sid ? p->sid : kProcessGroup));
+}
+
+trap::Sys setpgid(int32_t gpid, int32_t gpgid) {
+  if (gpid < 0 || gpgid < 0) return trap::Sys::fail(d::EINVAL_);
+  int32_t target_gpid = gpid ? gpid : self().pid;
+  int32_t target_gpgid = gpgid ? gpgid : target_gpid;
+  pid_t target_hpid = -1;
+  pid_t target_hpgid = -1;
+  {
+    shm::Hold h(g->lock);
+    Proc* target = by_pid(target_gpid);
+    if (!target || target->exited) return trap::Sys::fail(d::ESRCH_);
+    // The first guest process can lead a session without leading its host's.
+    if (target->sid == target->pid) return trap::Sys::fail(d::EPERM_);
+    target_hpid = target->host_pid;
+    if (target_gpgid == target_gpid) {
+      target_hpgid = target->host_pid;
+    } else {
+      for (const auto& p : g->procs) {
+        if (p.used && !p.exited && p.pgid == target_gpgid && p.sid == target->sid && p.host_pgid > 0) {
+          target_hpgid = p.host_pgid;
+          break;
+        }
+      }
+      if (target_hpgid <= 0) {
+        Proc* leader = by_pid(target_gpgid);
+        if (leader && !leader->exited && leader->sid == target->sid && leader->host_pid > 0)
+          target_hpgid = leader->host_pid;
+      }
+      if (target_hpgid <= 0) return trap::Sys::fail(d::EPERM_);
+    }
+  }
+  if (::setpgid(target_hpid, target_hpgid) != 0) return trap::Sys::fail(d::err(errno));
+  shm::Hold h(g->lock);
+  if (Proc* target = by_pid(target_gpid)) {
+    target->pgid = target_gpgid;
+    target->host_pgid = static_cast<int32_t>(target_hpgid);
+  }
+  return trap::Sys::ok();
+}
+
+trap::Sys getpgid(int32_t gpid) {
+  if (gpid < 0) return trap::Sys::fail(d::EINVAL_);
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(gpid ? gpid : self().pid);
+  if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
+  return trap::Sys::ok(static_cast<uint64_t>(p->pgid ? p->pgid : kProcessGroup));
+}
+
+int32_t pgid_of(int32_t gpid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(gpid ? gpid : self().pid);
+  return (p && p->pgid) ? p->pgid : kProcessGroup;
+}
+
+int32_t host_pgid_of_guest(int32_t guest_pgid) {
+  if (guest_pgid <= 0) return -1;
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && !p.exited && p.pgid == guest_pgid && p.host_pgid > 0) return p.host_pgid;
+  Proc* leader = by_pid(guest_pgid);
+  if (leader && !leader->exited && leader->host_pid > 0) return leader->host_pid;
+  return -1;
+}
+
+int32_t guest_pgid_of_host(int32_t host_pgid) {
+  if (host_pgid <= 0) return kProcessGroup;
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && !p.exited && p.host_pgid == host_pgid && p.pgid > 0) return p.pgid;
+  for (const auto& p : g->procs)
+    if (p.used && p.host_pgid == host_pgid && p.pgid > 0) return p.pgid;
+  if (Proc* leader = by_host_pid(host_pgid)) return leader->pgid ? leader->pgid : leader->pid;
+  return kProcessGroup;
 }
 
 int32_t guest_pid_of(int32_t host_pid) {
@@ -981,12 +1205,11 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
       if (WIFEXITED(st) || WIFSIGNALED(st)) {
         p->exited = true;
         p->used = false;
-        if (!p->task_gone) reap_task = p->task;  // (its slot may be another process's by now)
-        p->task_gone = true;
+        reap_task = take_task(*p);
       }
     }
   }
-  if (reap_task >= 0) ipc::task_destroy(reap_task);  // when the child could not (killed)
+  if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
   if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   int dst = wait_status_to_darwin(st);
   if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
@@ -998,13 +1221,43 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
   int sig = darwin_signal_to_linux(static_cast<int>(a[1]));
+  if (gpid == -1) {
+    ILOG(kMissing, "kill to all processes (-1)");
+    return trap::Sys::ok();
+  }
+  if (gpid <= 0) {
+    // Signal a guest process group: gpid == 0 targets self's group; gpid < -1 targets -gpid.
+    // Deliver individually to live guest host_pids in the group so host processes are never hit.
+    int32_t target_gpgid = (gpid == 0) ? self().pgid : -gpid;
+    pid_t targets[kMaxProcs];
+    int ntargets = 0;
+    {
+      shm::Hold h(g->lock);
+      for (auto& p : g->procs) {
+        if (!p.used || p.exited || p.pgid != target_gpgid || p.host_pid <= 0) continue;
+        if (sig == SIGCONT && p.suspend_count > 0) {
+          __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
+          shm::wake_all(&p.suspend_seq);
+        }
+        if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT)
+          continue;
+        targets[ntargets++] = p.host_pid;
+      }
+    }
+    if (ntargets == 0) return trap::Sys::fail(d::ESRCH_);
+    if (sig == 0) return trap::Sys::ok();
+    int sent = 0;
+    int last_err = 0;
+    for (int i = 0; i < ntargets; ++i) {
+      if (::kill(targets[i], sig) == 0) ++sent;
+      else last_err = errno;
+    }
+    if (sent == 0 && last_err) return trap::Sys::fail(d::err(last_err));
+    return trap::Sys::ok();
+  }
   pid_t hpid;
   {
     shm::Hold h(g->lock);
-    if (gpid <= 0) {
-      ILOG(kMissing, "kill to group %d", gpid);
-      return trap::Sys::ok();
-    }
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
     hpid = p->host_pid;

@@ -42,8 +42,15 @@ trap::Sys getppid();
 // The guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
 int32_t ppid_of(int32_t pid);
-// iDroid currently runs all guest processes in launchd's process group.
+// Default process group for launchd (pid 1).
 inline constexpr int32_t kProcessGroup = 1;
+trap::Sys setsid();
+trap::Sys getsid(int32_t pid);
+trap::Sys setpgid(int32_t pid, int32_t pgid);
+trap::Sys getpgid(int32_t pid);
+int32_t pgid_of(int32_t pid);
+int32_t host_pgid_of_guest(int32_t guest_pgid);
+int32_t guest_pgid_of_host(int32_t host_pgid);
 // The task index of a live process (-1: none or exited).
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
@@ -84,6 +91,10 @@ extern const char* g_panel_env;
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
 inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
+// The audit session id (au_asid_t) of this process or another (default 100000).
+int32_t asid();
+void set_asid(int32_t id);
+int32_t asid_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);

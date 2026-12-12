@@ -104,6 +104,7 @@
 
     <string name="first_boot_title">首次启动</string>
     <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：那会结束 iOS。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
+    <string name="first_boot_body_mac">macOS 首次启动会进入登录窗口并初始化桌面环境，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 在登录窗口使用初始账号 <b>darwin</b> 和密码 <b>darwin</b> 登录。\n• 点击右下角悬浮的 <b>⌨</b> 按钮可打开 Android 键盘与 Mac 修饰键栏。\n• 屏幕作为相对触控板使用：单指移动指针、轻点左键、双指轻点右键或滚动。\n• 保持 iDroid 在前台、屏幕常亮，最好接上充电器。</string>
     <string name="first_boot_start">启动 iOS</string>
     <string name="first_boot_no_firmware">固件还没有安装。</string>
 
@@ -115,7 +116,7 @@
     <string name="notification_title">正在下载 iOS 固件</string>
     <!-- 安装分享给 iDroid 或用它打开的 IPA 文件（InstallActivity、Installer）。 -->
     <string name="ipa_pick">安装 IPA</string>
-    <string name="ipa_pick_detail">从安卓本地选择 .ipa 文件并安装到 iOS</string>
+    <string name="ipa_pick_detail">从安卓本地选择 .ipa 文件并安装到 %1$s</string>
     <string name="ipa_no_picker">无法打开系统文件选择器</string>
     <string name="ipa_invalid_selection">无法读取所选文件，请重新选择本地 IPA 文件</string>
     <string name="ipa_target">安装到 iOS</string>
@@ -126,6 +127,9 @@
     <string name="ipa_no_space">存储空间不足：需要 %1$s，可用 %2$s。</string>
     <string name="ipa_phone_only">App 只能安装到 iPhone 或 iPad：请先在设置中切换。</string>
     <string name="ipa_read_failed">无法读取 %1$s。</string>
+
+    <string name="pad_zoom_guest">将双指手势交给 iPadOS</string>
+    <string name="pad_zoom_panel">用双指缩放 iPad 屏幕</string>
 
     <string name="local_open">打开本地 IPSW</string>
     <string name="local_install">正在从本地 IPSW 准备系统</string>
