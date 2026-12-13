@@ -20,6 +20,7 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
+#include "isa_compat.h"
 #include "log.h"
 #include "macho.h"
 #include "path.h"
@@ -471,13 +472,16 @@ void patch_shared_cache_fast_svc() {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
-    bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
+    bool is_corecrypto = (strcmp(name, "/usr/lib/system/libcorecrypto.dylib") == 0);
+    bool do_svc = !is_corecrypto &&
+                  (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
                    strcmp(name, "/usr/lib/dyld") == 0);
-    bool do_tpidr = do_svc ||
-                    strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
-                    strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
-                    strcmp(name, "/usr/lib/system/libsystem_pthread.dylib") == 0;
-    if (!do_svc && !do_tpidr) continue;
+    bool do_tpidr = !is_corecrypto &&
+                    (do_svc ||
+                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
+                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
+                     strcmp(name, "/usr/lib/system/libsystem_pthread.dylib") == 0);
+    if (!is_corecrypto && !do_svc && !do_tpidr) continue;
 
     uint32_t mh[8];
     memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
@@ -492,6 +496,13 @@ void patch_shared_cache_fast_svc() {
         uint32_t initprot = rd<uint32_t>(cmds + at + 60);
         uint32_t nsects = rd<uint32_t>(cmds + at + 64);
         if (initprot & 4) {
+          if (is_corecrypto) {
+            uint64_t seg_addr = rd<uint64_t>(cmds + at + 24);
+            uint64_t seg_size = rd<uint64_t>(cmds + at + 32);
+            isa_compat::set_keep_range(seg_addr, seg_addr + seg_size);
+            at += len;
+            continue;
+          }
           for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= len; ++s) {
             const uint8_t* sect = cmds + at + 72 + s * 80;
             uint64_t saddr = rd<uint64_t>(sect + 32);
@@ -688,7 +699,8 @@ void reset_and_map_shared_cache(const char* guest_dir) {
 
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
-  // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
+  // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*);
+  // plus PAuth/RCpc/CNTPCT_EL0 plain rewrites for standalone executables, bundles, and plugins.
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0;
   for (uint64_t i = 0; i < n; ++i) {
@@ -700,9 +712,75 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
       ++hits;
     }
   }
-  if (hits) {
+
+  uint64_t isa_hits = 0;
+  uint32_t mh[8] = {};
+  if (len >= sizeof mh) memcpy(mh, w, sizeof mh);
+  if (mh[0] == 0xFEEDFACFu && mh[1] == 0x0100000Cu && mh[5] <= len - sizeof mh) {
+    const auto* cmds = reinterpret_cast<const uint8_t*>(addr + sizeof mh);
+    bool keep_isa = false;
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+      uint32_t cmd = rd<uint32_t>(cmds + at), clen = rd<uint32_t>(cmds + at + 4);
+      if (clen < 8 || clen > mh[5] - at) break;
+      if (cmd == 0xD && clen >= 24) {  // LC_ID_DYLIB
+        uint32_t name_off = rd<uint32_t>(cmds + at + 8);
+        if (name_off < clen &&
+            strncmp(reinterpret_cast<const char*>(cmds + at + name_off),
+                    "/usr/lib/system/libcorecrypto.dylib", clen - name_off) == 0) {
+          keep_isa = true;
+          break;
+        }
+      }
+      at += clen;
+    }
+    if (!keep_isa) {
+      for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+        uint32_t cmd = rd<uint32_t>(cmds + at), clen = rd<uint32_t>(cmds + at + 4);
+        if (clen < 8 || clen > mh[5] - at) break;
+        if (cmd == 0x19 && clen >= 72) {  // LC_SEGMENT_64
+          uint64_t seg_fileoff = rd<uint64_t>(cmds + at + 40);
+          uint32_t initprot = rd<uint32_t>(cmds + at + 60);
+          uint32_t nsects = rd<uint32_t>(cmds + at + 64);
+          if (initprot & 4) {
+            for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= clen; ++s) {
+              const uint8_t* sect = cmds + at + 72 + s * 80;
+              uint64_t ssize = rd<uint64_t>(sect + 40);
+              uint32_t sect_off = rd<uint32_t>(sect + 48);
+              uint32_t sflags = rd<uint32_t>(sect + 64);
+              if (!(sflags & 0x80000400u) || ssize < 4 || sect_off < seg_fileoff) continue;
+              uint64_t rel = sect_off - seg_fileoff;
+              if (rel >= len || ssize > len - rel) continue;
+              auto* sw = reinterpret_cast<uint32_t*>(addr + rel);
+              uint64_t snw = ssize / 4;
+              for (uint64_t i = 0; i < snw; ++i) {
+                if (uint32_t p = isa_compat::plain_instruction(sw[i])) {
+                  sw[i] = p;
+                  ++isa_hits;
+                }
+              }
+            }
+          }
+        }
+        at += clen;
+      }
+    }
+  } else {
+    const uint32_t stub_braa = isa_compat::plain_instruction(0xD71F0A11u);
+    for (uint64_t i = 0; i < n; ++i) {
+      if ((w[i] & 0xFFFFFFE0u) == 0xD53BE020u) {
+        w[i] = 0xD53BE040u | (w[i] & 31u);
+        ++isa_hits;
+      } else if (stub_braa && i + 1 < n && w[i] == 0xF9400230u && w[i + 1] == 0xD71F0A11u) {
+        w[i + 1] = stub_braa;
+        ++isa_hits;
+      }
+    }
+  }
+
+  if (hits || isa_hits) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
-    ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
+    ILOG(kLoad, "rewrote %llu tpidr + %llu isa insns at %#llx",
+         (unsigned long long)hits, (unsigned long long)isa_hits, (unsigned long long)addr);
   }
 }
 
