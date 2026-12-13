@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
 
@@ -74,6 +75,32 @@ final class Gpu {
         }
     }
 
+    enum TurnipMode {
+        SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
+        UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
+        UBWC(R.string.settings_turnip_ubwc, "TU_DEBUG="),
+        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc");
+
+        private static final String PREF = "turnip_mode";
+        final int label;
+        private final String[] env;
+
+        TurnipMode(int label, String... env) {
+            this.label = label;
+            this.env = env;
+        }
+
+        static TurnipMode current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return SAFE; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start (a package built without it, a file `no-gpu` beside
@@ -85,7 +112,7 @@ final class Gpu {
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home) {
+    static List<String> start(Context c, File home, PhoneDisplay display) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
@@ -122,6 +149,8 @@ final class Gpu {
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
+                } else if (display != null) {
+                    Collections.addAll(cmd, "--mode", display.mode());
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
@@ -203,7 +232,7 @@ final class Gpu {
     private static List<Driver> drivers(Context c, File home) {
         File libs = new File(c.getApplicationInfo().nativeLibraryDir);
         boolean shim = new File(libs, SHIM).exists();
-        boolean hasTurnip = shim && new File(libs, TURNIP).exists();
+        boolean hasTurnip = carriesTurnip(c);
         boolean hasPanvk = shim && new File(libs, PANVK).exists();
         boolean hasMali = new File("/dev/mali0").exists();
         boolean hasKgsl = new File("/dev/kgsl-3d0").exists();
@@ -230,21 +259,28 @@ final class Gpu {
         return candidates;
     }
 
+    static boolean carriesTurnip(Context c) {
+        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
+        return new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+    }
+
     /**
-     * The host's options for a driver: none for the device's own; for Turnip, --driver with
-     * `TU_DEBUG=noubwc`; for PanVK, --driver and --driver-name `libvulkan_panfrost.so` with
-     * zero-copy `hidl-mapper4` AFBC presentation through Android's loader by default (overridable
-     * via `gpu-host.args`), plus `PANVK_TLS_SPARSE=0` so sparse `shader_present` core masks (e.g.
-     * MT6895 Mali-G610 MC6 `0x130013`, 6 cores across 21 core IDs) use fully backed device TLS
-     * instead of sparse `KBASE_IOCTL_MEM_ALIAS` regions that trigger `FATAL_CS_BUS_FAULT` on
-     * Valhall `v10` CSF.
+    /**
+     * The host's options for a driver: none for the device's own; for Turnip, --driver and the
+     * selected {@link TurnipMode} (by default uncompressed `TU_DEBUG=noubwc`, since mismatched
+     * `TP_UBWC_FLAG_HINT` causes diamond-shaped black dots, docs/gpu/adreno-740-turnip.md); for
+     * PanVK, --driver and --driver-name `libvulkan_panfrost.so` with zero-copy `hidl-mapper4`
+     * AFBC presentation through Android's loader by default, plus `PANVK_TLS_SPARSE=0` so sparse
+     * `shader_present` core masks use fully backed device TLS on Valhall `v10` CSF. `gpu-host.args`
+     * comes after these options and can override them for debugging.
      */
     private static List<String> driver(Context c, Driver drv) {
         List<String> o = new ArrayList<>();
         if (drv == Driver.SYSTEM) return o;
         String libs = c.getApplicationInfo().nativeLibraryDir;
         if (drv == Driver.TURNIP) {
-            Collections.addAll(o, "--env", "TU_DEBUG=noubwc", "--driver", libs, "--driver-name", TURNIP);
+            for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
+            Collections.addAll(o, "--driver", libs, "--driver-name", TURNIP);
         } else if (drv == Driver.PANVK) {
             Collections.addAll(o, "--env", "PANVK_TLS_SPARSE=0",
                     "--driver", libs, "--driver-name", PANVK);
@@ -383,15 +419,45 @@ final class Gpu {
         Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest (capped at 120 Hz on PanVK).
-        float fastest = 0;
-        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
-        if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        int refreshHz = Math.round(fastest);
-        if (drv == Driver.PANVK && refreshHz > 120) refreshHz = 120;
-        if (refreshHz > 60)
-            Collections.addAll(o, "--refresh", String.valueOf(refreshHz));
+        // iOS draws as often as this screen refreshes, up to the rate the system allows (capped
+        // at 120 Hz on PanVK). The fastest advertised mode can be above what the system allows
+        // (or on MT6895/PanVK, 144 Hz exceeds iOS's 120 Hz ceiling), so clamp to allowedRate().
+        // Sampled at boot, this fixes the guest's beat for the session: kernel/main.cpp
+        // takes it from --refresh into the guest's environment once, and nothing can
+        // change it short of a reboot. The boot rate ignores battery saver: capping it
+        // at 60 Hz under saver would latch the guest there for the whole session.
+        // PanelView caps only its own window and layer requests at 60 Hz while saver
+        // is on, and lets them back to the guest's rate when saver goes off. While
+        // saver is on the guest may pace above the 60 Hz panel until saver turns off.
+        float allowed = allowedRate(c, false);
+        if (drv == Driver.PANVK && allowed > 120) allowed = 120;
+        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
+    }
+
+    /**
+     * The rate the default display may refresh at: the highest mode at its current
+     * resolution at or under the peak the system allows (`saver`: capped at 60 Hz,
+     * which battery saver holds the panel to while it is on). 0 with no display.
+     * `peak_refresh_rate` is a per-user System setting, read for this app's user,
+     * and unset there is no known cap.
+     */
+    static float allowedRate(Context c, boolean saver) {
+        float allowed = 0;
+        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        if (d == null) return 0;
+        float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        float active = d.getMode().getRefreshRate();
+        // No known cap (no setting): keep the fastest mode at this resolution, as
+        // before. With a cap but no mode fitting under it, clamp to the cap.
+        for (Display.Mode m : d.getSupportedModes())
+            if (m.getPhysicalWidth() == d.getMode().getPhysicalWidth()
+                    && m.getPhysicalHeight() == d.getMode().getPhysicalHeight()
+                    && (peak == 0 || m.getRefreshRate() <= peak + 1))
+                allowed = Math.max(allowed, m.getRefreshRate());
+        if (allowed == 0) allowed = peak == 0 ? active : Math.min(active, peak);
+        return allowed;
     }
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */

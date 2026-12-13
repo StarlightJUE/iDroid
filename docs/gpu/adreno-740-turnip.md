@@ -100,9 +100,13 @@ On a Galaxy S23 (`SM-S911B`, Android 17 / One UI 9), turning UBWC back on with
 transitions (App Library, Safari tab overview), while the default `TU_DEBUG=noubwc` rendered
 cleanly.
 
-Where the firmware's system driver is known to set the hint, `files/gpu-host.args` (which comes
-after the app's options) can turn compression back on with the hint, as run E3 did on the test
-phone:
+When the package carries Turnip, Settings → Turnip GPU Mode offers the default **Safe (No UBWC)**,
+**UBWC On + Flag Hint** (run E3), **UBWC On** (Turnip's own hint default), and **Sysmem Fallback**
+(`TU_DEBUG=sysmem,noubwc`). The choice takes effect the next time the host starts with Turnip;
+it does not change driver selection. Return to Safe if a compressed mode shows artifacts.
+
+For debugging, `files/gpu-host.args` still comes after the app's options and can override them.
+For example, to turn compression back on with the hint:
 
 ```
 -v

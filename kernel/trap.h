@@ -47,6 +47,18 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 // In a forked child: forget the parent's psynch mutex handoffs.
 void reset_sync_after_fork();
 
+// NECP result readiness and lifetime (bsd_net.cpp).
+bool net_ipv4_route();
+void necp_route_event();
+void necp_route_tick();
+void necp_duplicated(int from, int to, bool clofork = false);
+int necp_clofork(int fd, int flags = -1);
+void net_fd_closed(int fd);
+void necp_before_fork();
+void necp_after_fork();
+enum class NecpReset { Fork, Spawn, Exec };
+void necp_reset(NecpReset how);
+
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);

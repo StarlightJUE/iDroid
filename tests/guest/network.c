@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <mach/mach.h>
+#include <sys/fileport.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -157,13 +159,14 @@ static int refused(void) {
 static int datagram(struct sockaddr* addr);
 static int sockopts_and_close_reuse(void);
 static int listener(void);
+static int through_dup(int edge);
 static int http(int port);
 
 int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener() | interfaces() | routing_socket() | refused();
+            listener() | through_dup(0) | through_dup(1) | interfaces() | routing_socket() | refused();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -247,6 +250,64 @@ static int listener(void) {
   close(c);
   close(ls);
   close(kq);
+  return bad;
+}
+
+// A stream socket connected or put to listen through a duplicate descriptor wakes the read
+// and write filters registered on the original one: the unconnected state is the socket's,
+// not the fd's. Until then both stay quiet, as XNU's do.
+static int through_dup(int edge) {
+  struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t size = sizeof addr;
+  struct timespec none = {0, 50000000}, wait = {3, 0};
+  struct kevent64_s ev, cev[2];
+  int kq = kqueue(), ls = socket(AF_INET, SOCK_STREAM, 0), ls2 = -1;
+  int c = -1, c2 = -1, s = -1, seen = 0, bad = 1;
+  if (edge) {
+    fileport_t port;
+    if (ls < 0 || fileport_makeport(ls, &port)) { perror("TCP through dup: fileport"); goto out; }
+    ls2 = fileport_makefd(port);
+    mach_port_deallocate(mach_task_self(), port);
+  } else if (ls >= 0) {
+    ls2 = dup(ls);
+  }
+  if (kq < 0 || ls2 < 0 || fcntl(ls, F_SETFL, O_NONBLOCK) || bind(ls, (struct sockaddr*)&addr, size) ||
+      getsockname(ls, (struct sockaddr*)&addr, &size)) { perror("TCP through dup: setup"); goto out; }
+  ev = (struct kevent64_s){.ident = (uint64_t)ls, .filter = EVFILT_READ, .flags = EV_ADD | EV_ONESHOT};
+  if (kevent64(kq, &ev, 1, &ev, 1, 0, &none) != 0) { printf("TCP through dup: unconnected listener readable\n"); goto out; }
+  c = socket(AF_INET, SOCK_STREAM, 0);
+  c2 = c >= 0 ? dup(c) : -1;
+  if (c2 < 0) { perror("TCP through dup: dup"); goto out; }
+  if (edge) {
+    // Watch a duplicate, close the original, and connect via another alias.
+    close(c);
+    c = fcntl(c2, F_DUPFD, 32);
+    if (c < 0) { perror("TCP through dup: F_DUPFD"); goto out; }
+  }
+  cev[0] = (struct kevent64_s){.ident = (uint64_t)c, .filter = EVFILT_READ, .flags = EV_ADD | (edge ? EV_CLEAR : 0)};
+  cev[1] = (struct kevent64_s){.ident = (uint64_t)c, .filter = EVFILT_WRITE, .flags = EV_ADD | (edge ? EV_CLEAR : EV_ONESHOT)};
+  if (kevent64(kq, cev, 2, cev, 2, 0, &none) != 0) { printf("TCP through dup: unconnected client ready\n"); goto out; }
+  if (listen(ls2, 4) || connect(c2, (struct sockaddr*)&addr, sizeof addr)) { perror("TCP through dup: connect"); goto out; }
+  // The listener readable and the client writable, in either order; each fires once.
+  for (int i = 0; i < 2 && kevent64(kq, NULL, 0, &ev, 1, 0, &wait) == 1; ++i) {
+    if (ev.flags & (EV_ERROR | EV_EOF)) goto out;
+    if (ev.ident == (uint64_t)ls && ev.filter == EVFILT_READ) seen |= 1;
+    else if (ev.ident == (uint64_t)c && ev.filter == EVFILT_WRITE) seen |= 2;
+  }
+  if (seen != 3) { printf("TCP through dup: after connect, ready %d of 3\n", seen); goto out; }
+  if (edge && kevent64(kq, NULL, 0, &ev, 1, 0, &none) != 0) { printf("TCP through dup: replayed write\n"); goto out; }
+  if ((s = accept(ls, NULL, NULL)) < 0 || write(s, "x", 1) != 1) { perror("TCP through dup: accept"); goto out; }
+  if (kevent64(kq, NULL, 0, &ev, 1, 0, &wait) != 1 || ev.ident != (uint64_t)c || ev.filter != EVFILT_READ ||
+      (ev.flags & (EV_ERROR | EV_EOF)) || ev.data != 1) { printf("TCP through dup: client not readable\n"); goto out; }
+  bad = 0;
+out:
+  printf("TCP through dup%s: %s\n", edge ? " (EV_CLEAR)" : "", bad ? "failed" : "ok");
+  if (s >= 0) close(s);
+  if (c2 >= 0) close(c2);
+  if (c >= 0) close(c);
+  if (ls2 >= 0) close(ls2);
+  if (ls >= 0) close(ls);
+  if (kq >= 0) close(kq);
   return bad;
 }
 

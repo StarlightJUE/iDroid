@@ -92,7 +92,7 @@ of either tries the device's own driver first again). The `driver` part needs Me
 packaging and pyyaml, flex, bison, glslangValidator and CMake; `TURNIP=FILE` takes a
 `libvulkan_freedreno.so` built elsewhere, with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and
 the copyright notices and terms of what is built into it). The `panvk` part fetches the pinned
-`panvk-kbase-v26.3.1` `libvulkan_panfrost.so` (verified by SHA-256) or takes `PANVK=FILE` (with
+`panvk-kbase-v26.3.1-hidl4` `libvulkan_panfrost.so` (verified by SHA-256) or takes `PANVK=FILE` (with
 optional `PANVK_NOTICES=FILE`).
 
 Where the host does not start (no GPU the library takes, a package built without
@@ -277,7 +277,7 @@ down from ~73,662) relies on four fixes in `gpu/patches/metal2vulkan`: clearing
 (and skipping per-draw in-pass barriers beyond the load-to-first-read barrier when it is
 active), emitting an explicit load-to-first-read `BY_REGION` barrier, and using a
 two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single-sample
-passes with ≥ 2 colour attachments to avoid an Adreno 840 FlexRender direct-mode vs. GMEM
+passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs. GMEM
 split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on

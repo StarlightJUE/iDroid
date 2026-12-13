@@ -103,7 +103,11 @@ if command -v go >/dev/null; then
   mkdir -p "$O/assets"
   {
     echo "== Go $(go env GOVERSION)"
-    if [ -f "$(go env GOROOT)/LICENSE" ]; then cat "$(go env GOROOT)/LICENSE"; else echo "(BSD-3-Clause: https://go.dev/LICENSE)"; fi
+    go_lic=""
+    for cand in "$(go env GOROOT)/LICENSE" /usr/share/licenses/golang/LICENSE /usr/share/doc/golang/copyright; do
+      if [ -f "$cand" ]; then go_lic="$cand"; break; fi
+    done
+    if [ -n "$go_lic" ]; then cat "$go_lic"; else echo "(Go BSD-3-Clause license: https://go.dev/LICENSE)"; fi
     echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
@@ -149,6 +153,11 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; 
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+if [ -d build/guest-installer/clip ]; then
+  mkdir -p "$O/assets/clip"
+  cp -R build/guest-installer/clip/Payload "$O/assets/clip/"
+  (cd "$O" && zip -q -r base.apk assets/clip)
+fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)

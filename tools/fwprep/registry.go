@@ -767,7 +767,7 @@ const registryVersion = "6\n"
 const watchRegistryVersion = "3.1\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-1\n"
+const macRegistryVersion = "mac-2\n"
 
 // And of an iPad's tree.
 const padRegistryVersion = "1\n"
@@ -865,12 +865,16 @@ func writeRegistryAndStamp(dir string, v value, stamp string) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicMode(path, data, 0o644)
+}
+
+func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
 	}

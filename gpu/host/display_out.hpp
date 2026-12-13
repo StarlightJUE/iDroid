@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -198,6 +199,7 @@ class DisplayOut {
 
   // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
+    pthread_setname_np(pthread_self(), "display-link");
     for (;;) {
       int sv[2];
       if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {

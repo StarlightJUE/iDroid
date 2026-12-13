@@ -41,6 +41,7 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 }  // namespace vm
 
 namespace identity {
+unsigned display_scale() { return 2; }
 const Identity& get() {
   static Identity i;
   return i;
@@ -233,12 +234,13 @@ int main() {
   // A registry of two entries: the root and one service with a number, a bool, a string
   // and data property.
   Val service = Val::dictOf({
-      {"name", Val("TestService")},
+      {"name", Val("chosen")},
       {"class", Val("TestService")},
       {"chain", Val::arrOf({Val("TestService"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
       {"id", Val(2)},
       {"planes", Val(1)},
       {"props", Val::dictOf({
+          {"display-scale", Val::data(std::string("\x03\0\0\0", 4))},
           {"Numeric", Val(100)},
           {"Flag", Val(true)},
           {"Text", Val("hello")},
@@ -279,6 +281,14 @@ int main() {
   expect("get_property_bytes bool", ask(2812, 1, flag, &payload), 0);
   if (payload.size() < 4 || u32At(payload, 0) != 4 || payload.substr(4, 4) != std::string("Yes\0", 4)) {
     printf("FAIL get_property_bytes bool: the payload is not Yes\\0\n");
+    ++failures;
+  }
+  std::string scale;
+  putCStr(scale, "display-scale");
+  put32(scale, 4);
+  expect("chosen display-scale", ask(2812, 1, scale, &payload), 0);
+  if (payload.size() < 8 || u32At(payload, 0) != 4 || u32At(payload, 4) != 2) {
+    printf("FAIL chosen display-scale: expected 2x\n");
     ++failures;
   }
   std::string miss;

@@ -109,6 +109,14 @@ int main() {
   // A path through directories: "." and ".." take back what they follow.
   at("/dir/file", want);
   expect("/dir/sub/../file", 0, want);
+  expect("/.nofollow/dir/file", 0, want, false);
+  expect("/.nofollow//dir/file", 0, want);
+  expect("/.nofollow/link/file", darwin::ELOOP_, nullptr, false);
+  expect("/.nofollow/link", darwin::ELOOP_);
+  at("/link", want);
+  expect("/.nofollow/link", 0, want, false);
+  at("/.nofollow-other", want);
+  expect("/.nofollow-other", 0, want);
   at("/dir", want);
   expect("/dir/../dir", 0, want);
   expect("/dir/sub/../../dir", 0, want);

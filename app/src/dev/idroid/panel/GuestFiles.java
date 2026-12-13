@@ -32,7 +32,9 @@ final class GuestFiles {
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
+            daemonJobs(c, root);
             timeZone(root);
+            registry(c, root);
             return;
         }
         if (!device.ios()) {  // the daemons and the driver are built for iOS
@@ -201,7 +203,7 @@ final class GuestFiles {
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
      */
-    private static int copy(Context c, String prefix, File to) {
+    static int copy(Context c, String prefix, File to) {
         int files = 0;
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {

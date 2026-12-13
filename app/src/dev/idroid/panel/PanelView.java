@@ -4,15 +4,20 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.content.Context;
+import android.database.ContentObserver;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
@@ -47,8 +52,28 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * keeps moving) the Home Screen is there.
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
-    /** The panel's shape until the first frame says otherwise (iPhone14,7). */
+    /**
+     * The rate to ask for with saver off: the guest's own, as it reports it
+     * (onRefreshRate). Never raised above it (see saverObserver).
+     */
     private volatile int requestedHz;
+    private volatile boolean saverOn;  // saver as last applied; any thread
+    // Battery saver changes, as Settings.Global's low_power: on, this panel's rate
+    // requests cap at 60 Hz; off, they go back to the guest's own rate. The guest's
+    // beat cannot move (kernel/main.cpp baked --refresh into its environment at
+    // boot, at the capped peak whether saver was on or not), only these requests.
+    // A CPU guest beats at ikernel's 60 Hz default (no --refresh is passed where
+    // the GPU's host did not start), so going back to its reported rate, never to
+    // the peak, keeps its requests at its own rate after saver leaves.
+    private final ContentObserver saverObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+        @Override
+        public void onChange(boolean selfChange, Uri uri) {
+            boolean saver = saverOnNow();
+            if (saver == saverOn) return;
+            saverOn = saver;
+            applyRate(effectiveHz(saver));
+        }
+    };
     private final float defaultAspect;
     /**
      * A watch: its panel is small, as a watch's is, with round corners, in a case (WatchCase).
@@ -187,11 +212,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             defaultAspect = device.aspect;
         }
         readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
+        saverOn = saverOnNow();
         zoomButton = device == Device.PAD ? new ZoomButton(context) : null;
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
         textPaint.setTextAlign(Paint.Align.CENTER);
         java.util.Arrays.fill(pointerOfFinger, -1);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        getContext().getContentResolver().registerContentObserver(
+                Settings.Global.getUriFor("low_power"), false, saverObserver);
+        int hz = requestedHz;
+        if (hz > 0) onRefreshRate(hz);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        getContext().getContentResolver().unregisterContentObserver(saverObserver);
+        super.onDetachedFromWindow();
     }
 
     /** What the screen says while there is no picture. */
@@ -212,6 +253,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** A new boot: the failure the last one ended with goes. */
     void clearFailure() {
         layerFramesAtBoot = DisplayLink.frames();
+        requestedHz = 0;  // the last boot's rate goes with it: the new guest reports its own
         failed = false;
         status = "";
         statusDetail = "";
@@ -221,13 +263,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void setLink(PanelLink link) {
         synchronized (lock) { this.link = link; }
         onConnection(link, false);
-    }
-
-    @Override
-    protected void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        int hz = requestedHz;
-        if (hz > 0) onRefreshRate(hz);
     }
 
     // ---- drawing ----
@@ -296,8 +331,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         DisplayLink.surface(this, holder.getSurface());
         placeLayer();
-        int hz = requestedHz;
-        if (hz > 0) onRefreshRate(hz);
+        applyRateNow();
         draw();
         keepMoving();
     }
@@ -759,16 +793,70 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         placeLayer();
         draw();
         refreshControls();
+        post(() -> keepScreenOn(on));
+    }
+
+    /** Whether iOS's screen is on (its side button, Auto-Lock). */
+    boolean isPanelOn() {
+        return panelOn;
+    }
+
+    /**
+     * While iOS's screen is on, Android's stays on; when iOS turns its screen off (Auto-Lock,
+     * the side button), Android's own screen timeout applies again, so the phone does not light
+     * a black screen until its battery runs out.
+     */
+    private void keepScreenOn(boolean on) {
+        if (!(getContext() instanceof Activity)) return;
+        Activity a = (Activity) getContext();
+        Window w = a.getWindow();
+        if (on && !a.isInPictureInPictureMode()) {  // (in picture-in-picture it is off)
+            w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
     }
 
     /**
      * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
      * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
      * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
+     * Battery saver caps those requests at 60 Hz while it is on and lets them back to
+     * the guest's own rate when it goes off (saverObserver); the guest's own beat,
+     * set at boot to the capped peak, does not move.
      */
     @Override
     public void onRefreshRate(int hz) {
-        requestedHz = hz;
+        // Heard again at each panel power change: never back below the most this
+        // guest has reported (clearFailure resets it between boots).
+        if (hz > requestedHz) requestedHz = hz;
+        applyRateNow();
+    }
+
+    /** Whether battery saver is on now. */
+    private boolean saverOnNow() {
+        PowerManager pm = getContext().getSystemService(PowerManager.class);
+        return pm != null && pm.isPowerSaveMode();
+    }
+
+    /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
+    private int effectiveHz(boolean saver) {
+        if (!saver) return requestedHz;
+        int hz = Math.round(Gpu.allowedRate(getContext(), true));
+        if (hz < 10) hz = 60;
+        return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
+    }
+
+    /** Asks for the rate the display allows now. Any thread. */
+    private void applyRateNow() {
+        boolean saver = saverOnNow();
+        saverOn = saver;
+        applyRate(effectiveHz(saver));
+    }
+
+    /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
+    private void applyRate(int hz) {
+        if (hz <= 0) return;
         DisplayLink.frameRate(this, hz);
         post(() -> {
             Display display = getDisplay();

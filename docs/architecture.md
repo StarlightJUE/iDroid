@@ -37,7 +37,7 @@ app and links are structured, and where everything lives in the repository.
 
 ## Firmware preparation (`tools/fwprep`)
 
-`tools/fwprep` (Go, with cgo for LZFSE) is the single implementation of every firmware
+`tools/fwprep` (Go, with cgo for LZFSE and zlib) is the single implementation of every firmware
 preparation step, compiled both as `libfwprep.so` for the Android app and as a host binary
 (`build/host/fwprep`) for computer-side scripts:
 
@@ -48,10 +48,20 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    phone).
 2. **Unpacking (`fwprep install`).** Reads the APFS images directly out of the AEA archives
    (using the key from the URL Apple embeds in them) and unpacks the System volume and OS
-   cryptex into the root directory.
-3. **Shared cache (`fwprep cache`).** Rebases at slide 0, rewrites thread-pointer accesses
-   and ISA compatibility instructions (`-ldar`, `-nopauth`), and applies `codePatches`
-   defined in `tools/fwprep/cache.go`.
+   cryptex into the root directory. The AEA reader passes authenticated plaintext buffers
+   directly to its cache. It recycles an evicted buffer only after the last reader has
+   finished copying from it. The APFS reader keeps parsed nodes with their validated
+   blocks and inflates complete zlib chunks directly into the worker's output buffer.
+   One walker creates parent directories. Workers create
+   empty directories and unpack files, writing each inode once before linking or copying
+   its other names. The install skips the dyld symbols, atlas and maps that cache
+   preparation would delete. The standalone `fwprep extract` keeps them.
+3. **Shared cache (`fwprep cache`).** During installation, each worker rebases a subcache
+   at slide 0 and rewrites thread-pointer accesses and ISA compatibility instructions
+   (`-ldar`, `-nopauth`) as soon as it finishes writing that file. This avoids reading
+   several GB back from storage. The cache step then uses the main file's UUID to select
+   and apply the patches defined in `tools/fwprep/cache.go`. The standalone `fwprep cache`
+   still does all of this on an extracted directory.
 4. **IOKit registry (`fwprep registry`).** Compiles the device tree into
    `System/Library/Caches/idroid/registry.bin`. The app refreshes older registries at boot.
    For local IPSW installs without a retained tree, fwprep updates the battery and motion
@@ -64,6 +74,9 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    files themselves live in the root directory).
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
    `launchd` job cache (`/System/Library/xpc/launchd.plist`).
+
+`fwprep install` reports each completed step's elapsed time on stderr. These timings appear
+in the CI install log and in the app's `fwprep.log`. Download and first boot are separate.
 
 ### A second device: Apple Watch (experimental)
 
@@ -220,6 +233,13 @@ the app's network access:
 
 - Outbound access is enabled by default for every guest app and background service,
   including daemons started before an app is opened.
+- An NECP descriptor is readable while any client has an unread path result.
+  The process's epoll thread watches the panel's atomic replacement of `network-v4`
+  through inotify and checks the effective IPv4 route again, even while clients are
+  waiting. Its timer thread also checks every three seconds while clients exist,
+  as the file can outlive the panel. A change of route availability makes all
+  their results unread again. Duplicates surviving a fork share the client and
+  flow tables with the parent, along with the descriptor's readiness.
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
@@ -244,6 +264,15 @@ the app's network access:
 - WebKit Networking falls back to TCP for HTTPS: IPv4 UDP port 443 attempts via `connectx`
   return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
   implemented in `ikernel`.
+
+In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
+Android's validation and VPN state. Only **Run check** asks the running guest's
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` and, on success,
+send a single HTTPS HEAD to `https://example.com/`. The session uses no cookies,
+credentials or cache and declines redirects. The site can see the public source IP.
+The guest writes one status byte per stage to a fresh private file beside the
+root through `/dev/idroid-network-report`. The report contains no addresses.
+An absent helper or a missing report leaves the guest status unknown.
 
 To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
 `scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use

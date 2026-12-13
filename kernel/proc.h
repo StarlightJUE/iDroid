@@ -55,6 +55,9 @@ int32_t guest_pgid_of_host(int32_t host_pgid);
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
 int32_t guest_pid_of(int32_t host_pid);  // -1: not a guest process
+int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe inside signal handlers
+void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
+bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
 // Finds children of this process that died without saying so (see proc.cpp). Returns
@@ -101,6 +104,9 @@ bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// A targeted sandbox container extension takes effect only when the recipient consumes it.
+void issue_container(int32_t pid, const char* path);
+void consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).

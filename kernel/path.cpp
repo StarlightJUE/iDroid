@@ -102,7 +102,11 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     memcpy(out, b, olen + 1);
   }
   int links = 0;
-  size_t pos = 0;
+  // Darwin's /.nofollow/ prefix (XNU vfs_lookup.c) forbids traversing symlinks.
+  // A rename can still address a final symlink itself, as follow_last is false.
+  constexpr std::string_view prefix = "/.nofollow/";
+  const bool nofollow = std::string_view(guest, plen).starts_with(prefix);
+  size_t pos = nofollow ? prefix.size() : 0;
   while (true) {
     while (pending[pos] == '/') ++pos;
     if (!pending[pos]) break;
@@ -130,7 +134,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
     if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
-    if (++links > 32) return darwin::ELOOP_;
+    if (nofollow || ++links > 32) return darwin::ELOOP_;
     ssize_t ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;

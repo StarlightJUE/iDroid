@@ -8,6 +8,8 @@
 #include <net/if.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -18,6 +20,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,6 +34,7 @@
 #include "torch.h"
 #include "memobj.h"
 #include "path.h"
+#include "shm.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -656,6 +662,7 @@ Sys open_socket(int domain, int type, int protocol) {
       return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
     if (fd >= 0) set_inert_ctl(fd, false);
+    if (fd >= 0 && type == SOCK_STREAM) kevent::socket_waiting(fd);
     return host(fd);
   }
   // Local sockets: their addresses are paths under the root (Address).
@@ -665,6 +672,7 @@ Sys open_socket(int domain, int type, int protocol) {
     if (protocol) return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(AF_UNIX, type, 0);
     if (fd >= 0) set_inert_ctl(fd, false);
+    if (fd >= 0 && type != SOCK_DGRAM) kevent::socket_waiting(fd);
     return host(fd);
   }
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
@@ -740,6 +748,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
+  else kevent::socket_ready(fd);
   return result;
 }
 
@@ -864,31 +873,178 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   return host(getsockopt(fd, level, opt, gp<void>(a[3]), len));
 }
 
-// A UDP connect selects a route without sending any packets.
-bool ipv4_route() {
-  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return false;
-  sockaddr_in dst{};
-  dst.sin_family = AF_INET;
-  dst.sin_port = htons(80);
-  dst.sin_addr.s_addr = htonl(0xc0000201);
-  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
-  close(fd);
-  return ok;
+// The process's NECP descriptors. Like XNU's necp_fd_data (bsd/net/necp_client.c),
+// each open description owns its clients and flows. Its eventfd stays readable
+// as long as any client has an unread result.
+struct NecpClient {
+  uint8_t id[16];
+  bool read;
+};
+struct NecpFlow {
+  uint8_t id[16], client[16];
+};
+// A duplicate can survive fork. Share the results and the eventfd counter's
+// state across that fork, but keep descriptor numbers and flags process-local.
+// An anonymous shared mapping is reclaimed with the last process mapping it.
+// Only the pages actually used by these bounded tables are touched.
+struct NecpState {
+  shm::Lock lock;
+  std::atomic<size_t> nclients{0};  // also sampled to decide whether to watch
+  size_t nflows = 0;
+  bool signalled = false;
+  bool up = false;
+  NecpClient client[4096];
+  NecpFlow flow[16384];
+  std::span<NecpClient> clients() { return {client, nclients.load()}; }
+  std::span<NecpFlow> flows() { return {flow, nflows}; }
+
+  NecpClient* find(const uint8_t* id) {
+    for (const auto& f : flows())
+      if (!memcmp(f.id, id, 16)) { id = f.client; break; }
+    for (auto& c : clients())
+      if (!memcmp(c.id, id, 16)) return &c;
+    return nullptr;
+  }
+
+  void sync(int fd) {
+    auto all = clients();
+    bool unread = std::any_of(all.begin(), all.end(), [](const auto& c) { return !c.read; });
+    if (unread == signalled) return;
+    uint64_t count = 1;
+    ssize_t n;
+    do {
+      n = unread ? write(fd, &count, sizeof count) : read(fd, &count, sizeof count);
+    } while (n < 0 && errno == EINTR);
+    if (n == sizeof count || (n < 0 && errno == EAGAIN)) signalled = unread;
+  }
+};
+struct NecpDescriptor {
+  struct Fd {
+    int number;
+    bool clofork;
+    bool operator==(int fd) const { return number == fd; }
+  };
+  struct Unmap {
+    void operator()(NecpState* state) const { munmap(state, sizeof *state); }
+  };
+  std::vector<Fd> fds;
+  std::unique_ptr<NecpState, Unmap> state;
+};
+std::mutex g_necp_lock;
+std::vector<NecpDescriptor> g_necp;
+std::atomic<bool> g_has_necp{false};
+int g_route_source = -1;
+
+NecpDescriptor* necp_descriptor(int fd) {
+  for (auto& desc : g_necp)
+    if (std::find(desc.fds.begin(), desc.fds.end(), fd) != desc.fds.end()) return &desc;
+  return nullptr;
 }
 
+// NetworkLink atomically renames network-v4 into place, including when
+// Android loses its default network. Watch the containing directory, not
+// the replaced inode. The kevent timer thread also samples the route in
+// case the panel is absent or has stopped publishing.
+void start_route_watch() {
+  if (g_route_source >= 0) return;
+  std::string home = std::string(path::root()) + "/..";
+  int fd = -1;
+  if (access((home + "/network-v4").c_str(), F_OK) == 0) {
+    fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
+      close(fd);
+      fd = -1;
+    }
+  }
+  if (kevent::watch_network(fd)) g_route_source = fd;
+  else {
+    if (fd >= 0) close(fd);
+    ILOG(kMissing, "necp: cannot watch network changes");
+  }
+}
+
+bool have_clients() {
+  return std::any_of(g_necp.begin(), g_necp.end(), [](const auto& d) { return d.state->nclients != 0; });
+}
+
+void stop_unused_route_watch() {
+  if (g_route_source < 0 || have_clients()) return;
+  close(g_route_source);
+  g_route_source = -1;
+}
+
+void refresh_route() {
+  bool up = net_ipv4_route();
+  for (auto& desc : g_necp) {
+    auto& state = *desc.state;
+    shm::Hold hold(state.lock);
+    if (up == state.up) continue;
+    state.up = up;
+    for (auto& c : state.clients()) c.read = false;
+    state.sync(desc.fds.front().number);
+  }
+}
+
+Sys necp_open() {
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (fd < 0) return host(fd);
+  void* p = mmap(nullptr, sizeof(NecpState), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) {
+    int error = errno;
+    close(fd);
+    return Sys::fail(d::err(error));
+  }
+  auto& desc = g_necp.emplace_back();
+  desc.state.reset(new (p) NecpState);
+  desc.fds.push_back({fd, true});
+  g_has_necp = true;
+  return Sys::ok(static_cast<uint64_t>(fd));
+}
+
+// A client's result in XNU's order (necp_update_client_result): its flags, its id, the
+// policy result, then, with a route, the interface it routes through, the effective MTU and
+// that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
+size_t necp_result(const uint8_t* id, bool up, uint8_t* out) {
+  size_t n = 0;
+  auto put = [&](uint8_t type, const void* value, uint32_t length) {
+    out[n] = type;
+    memcpy(out + n + 1, &length, 4);
+    memcpy(out + n + 5, value, length);
+    n += 5 + length;
+  };
+  auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
+  put32(7, up ? 0x24u : 0u);  // FLAGS: HAS_IPV4 | SATISFIED
+  put(1, id, 16);             // CLIENT_ID
+  put32(2, 1);                // POLICY_RESULT: pass
+  if (up) {
+    put32(5, kInterfaceIndex);  // INTERFACE_INDEX
+    put32(10, 1500);            // EFFECTIVE_MTU
+    const uint32_t iface[2] = {1, kInterfaceIndex};  // INTERFACE: generation, index
+    put(8, iface, sizeof iface);
+  }
+  return n;
+}
+constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+
 Sys necp_action(const uint64_t* a) {
-  if (fcntl(static_cast<int>(a[0]), F_GETFD) < 0) return Sys::fail(d::EBADF_);
+  const int fd = static_cast<int>(a[0]);
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  auto* owner = necp_descriptor(fd);
+  if (!owner) return Sys::fail(fcntl(fd, F_GETFD) < 0 ? d::EBADF_ : d::err(ENODEV));
   auto* id = gp<uint8_t>(a[2]);
   auto* buf = gp<uint8_t>(a[4]);
   size_t size = a[5];
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
   if (a[1] == 9) {  // COPY_INTERFACE
+    // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
+    // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
     struct Interface {
-      char name[16];
+      char name[24];
       uint32_t index, generation, type, delegate, flags, mtu;
     };
+    static_assert(sizeof(Interface) == 48);
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
@@ -900,31 +1056,88 @@ Sys necp_action(const uint64_t* a) {
     memcpy(buf, &iface, sizeof iface);
     return Sys::ok();
   }
-  if (a[3] != 16) return Sys::fail(d::EINVAL_);
-  switch (a[1]) {
-    case 1:  // ADD
-      if (!fill_random(id, 16)) return Sys::fail(d::EIO_);
-      id[9] &= ~1;
-      return Sys::ok();
-    case 2: case 18: return Sys::ok();
-    case 4: case 16: case 26: {
-      static constexpr uint8_t empty[16]{};
-      if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
-      // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
-      struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
-      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
-      if (size < sizeof result) return Sys::fail(d::ERANGE_);
-      memcpy(buf, result, sizeof result);
-      return Sys::ok(sizeof result);
+  const uint64_t action = a[1];
+  const bool copy = action == 4 || action == 16 || action == 26;
+  static constexpr uint8_t wildcard[16]{};
+  // A copy without an id is the wildcard; one with an id of another length is ERANGE.
+  if (copy && a[2] && a[3] != 16) return Sys::fail(d::ERANGE_);
+  if (!copy && a[3] != 16) return Sys::fail(d::EINVAL_);
+  const uint8_t* want = a[2] ? id : wildcard;
+
+  auto& state = *owner->state;
+  if (action == 1) {
+    if (!size) return Sys::fail(d::EINVAL_);
+    start_route_watch();  // subscribe before sampling
+    refresh_route();
+  } else if (copy && (action == 4 || g_route_source < 0)) {
+    refresh_route();
+  }
+  shm::Hold hold(state.lock);
+  auto clients = state.clients();
+  auto flows = state.flows();
+  Sys result = Sys::ok();
+  switch (action) {
+    case 1: {  // ADD
+      if (clients.size() == std::size(state.client)) return Sys::fail(d::ENOMEM_);
+      NecpClient c{};
+      if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
+      c.id[9] &= ~1;
+      memcpy(id, c.id, 16);
+      state.client[clients.size()] = c;
+      state.nclients = clients.size() + 1;
+      break;
     }
-    case 17:  // ADD_FLOW
+    case 2:  // REMOVE
+      state.nflows = std::remove_if(flows.begin(), flows.end(),
+          [&](const auto& f) { return !memcmp(f.client, id, 16); }) - flows.begin();
+      state.nclients = std::remove_if(clients.begin(), clients.end(),
+          [&](const auto& c) { return !memcmp(c.id, id, 16); }) - clients.begin();
+      stop_unused_route_watch();
+      break;
+    case 18:  // REMOVE_FLOW
+      state.nflows = std::remove_if(flows.begin(), flows.end(),
+          [&](const auto& f) { return !memcmp(f.id, id, 16); }) - flows.begin();
+      break;
+    case 4: case 16: case 26: {  // COPY_RESULT, COPY_UPDATED_RESULT(_FINAL)
+      if (!size || !a[4]) return Sys::fail(d::EINVAL_);
+      NecpClient* c = nullptr;
+      if (!memcmp(want, wildcard, 16)) {
+        for (auto& x : clients)
+          if (!x.read) { c = &x; break; }
+      } else {
+        c = state.find(want);
+      }
+      if (!c) return Sys::fail(d::ENOENT_);
+      if (action != 4 && c->read) return Sys::ok();  // nothing new
+      uint8_t out[kNecpResultMax];
+      size_t n = necp_result(c->id, state.up, out);
+      if (size < n) {
+        if (action == 26) c->read = true;
+        state.sync(fd);
+        return Sys::fail(d::EINVAL_);
+      }
+      memcpy(buf, out, n);
+      c->read = true;
+      result = Sys::ok(n);
+      break;
+    }
+    case 17: {  // ADD_FLOW
       if (size < 36) return Sys::fail(d::EINVAL_);
+      auto* client = state.find(id);
+      if (!client) return Sys::fail(d::ENOENT_);
+      if (flows.size() == std::size(state.flow)) return Sys::fail(d::ENOMEM_);
       if (!fill_random(buf + 16, 16)) return Sys::fail(d::EIO_);
-      buf[25] |= 1;
-      return Sys::ok();
+      buf[25] |= 1;  // a flow's id
+      NecpFlow f{};
+      memcpy(f.id, buf + 16, 16);
+      memcpy(f.client, client->id, 16);
+      state.flow[state.nflows++] = f;
+      break;
+    }
     default: return Sys::fail(d::ENOTSUP_);
   }
+  state.sync(fd);
+  return result;
 }
 // Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
 // (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
@@ -1097,7 +1310,99 @@ bool net_route_fd(int fd) {
          !memcmp(&local, &peer, len);
 }
 
-void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
+// A network-v4 file can outlive its publisher, e.g. a standalone guest
+// running against the app root. Check even when inotify is available.
+void necp_route_tick() {
+  if (!g_has_necp) return;
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  if (have_clients()) refresh_route();
+  else stop_unused_route_watch();
+}
+
+// Called by the epoll thread, independently of any guest call on the descriptor.
+void necp_route_event() {
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  if (g_route_source < 0) return;  // last client already closed
+  alignas(inotify_event) char buf[4096];
+  ssize_t n = read(g_route_source, buf, sizeof buf);
+  for (ssize_t pos = 0; pos < n;) {
+    const auto* e = reinterpret_cast<const inotify_event*>(buf + pos);
+    if ((e->mask & IN_Q_OVERFLOW) || (e->len && !strcmp(e->name, "network-v4"))) {
+      refresh_route();
+      break;
+    }
+    pos += sizeof(*e) + e->len;
+  }
+}
+
+void net_fd_closed(int fd) {
+  set_inert_ctl(fd, false);
+  if (!g_has_necp) return;
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  if (fd == g_route_source) {
+    g_route_source = -1;
+    start_route_watch();
+    return;
+  }
+  auto* desc = necp_descriptor(fd);
+  if (!desc) return;
+  std::erase(desc->fds, fd);
+  if (desc->fds.empty()) {
+    std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
+    stop_unused_route_watch();
+    g_has_necp = !g_necp.empty();
+  }
+}
+
+void necp_duplicated(int from, int to, bool clofork) {
+  if (!g_has_necp || from == to) return;
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork});
+}
+
+// Darwin's FD_CLOFORK (sys/fcntl.h) has no Linux fcntl counterpart.
+int necp_clofork(int fd, int flags) {
+  if (!g_has_necp) return 0;
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  for (auto& desc : g_necp) {
+    for (auto& f : desc.fds) {
+      if (f.number != fd) continue;
+      if (flags >= 0) f.clofork = flags & 2;
+      return f.clofork ? 2 : 0;
+    }
+  }
+  return 0;
+}
+
+void necp_before_fork() { g_necp_lock.lock(); }
+void necp_after_fork() { g_necp_lock.unlock(); }
+
+// XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
+// both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
+void necp_reset(NecpReset how) {
+  if (!g_has_necp) return;
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  if (g_route_source >= 0) close(g_route_source);
+  g_route_source = -1;
+  // Keep these numbers occupied until any surviving clients have their new
+  // watch and epoll. Otherwise a just-closed fd still looks open to the child.
+  std::vector<int> closing;
+  for (auto& desc : g_necp) {
+    std::erase_if(desc.fds, [&](const auto& f) {
+      bool drop = how == NecpReset::Exec ? (fcntl(f.number, F_GETFD) & FD_CLOEXEC) : f.clofork;
+      if (!drop) return false;
+      closing.push_back(f.number);
+      return true;
+    });
+  }
+  std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
+  g_has_necp = !g_necp.empty();
+  if (how != NecpReset::Spawn && have_clients()) {
+    start_route_watch();
+    refresh_route();
+  }
+  for (int fd : closing) close(fd);
+}
 
 // A private loopback socket's name goes when its last descriptor does (in any process: a
 // duplicate keeps it): net_lo_closing gives its port before a close, net_lo_closed takes the
@@ -1201,6 +1506,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_connectx: {
+      // Argument failures before dst.read leave the socket as it was: still waiting (kevent.h).
       struct Endpoints {
         uint32_t srcif;
         uint64_t src;
@@ -1308,13 +1614,16 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
       return true;
     }
-    case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
+    case B_listen:
+      *out = listen_socket(fd, static_cast<int>(a[1]));
+      if (!out->err) kevent::socket_ready(fd);
+      return true;
     case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
-    case B_necp_open: *out = host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)); return true;
+    case B_necp_open: *out = necp_open(); return true;
     case B_necp_client_action: *out = necp_action(a); return true;
     default: return false;
   }

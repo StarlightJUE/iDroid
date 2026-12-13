@@ -39,6 +39,11 @@ DIST=$GPU_OUT/dist
 T=aarch64-linux-android
 
 build_lib() {
+    # The metal2vulkan working copy's directory name: reims-vgpu's patch series points Cargo
+    # at ../metal2vulkan/crates/…, so a copy under any other name makes Cargo fall back to
+    # the pinned git source and build the unpatched library. Nothing says so; the build
+    # succeeds, the library installs, and the runtime then refuses a device the patch took.
+    gpu_check_m2v
     (cd "$RVG" &&
         cargo rustc --release --target $T -p reims-vgpu-c --lib --crate-type cdylib \
             --no-default-features --features vulkan -- -C link-arg=-Wl,-soname,libreims_vgpu.so &&
@@ -375,3 +380,4 @@ for part in "$@"; do
         *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver, panvk)" >&2; exit 2 ;;
     esac
 done
+

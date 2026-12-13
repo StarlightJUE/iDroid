@@ -73,19 +73,26 @@ uint32_t gateway_to(uint32_t dest, uint32_t src, bool& routed) {
   return 0;
 }
 
-NetIfInfo net_if_info() {
-  NetIfInfo info;
-  // The same route as Network.framework's NECP path. No packet leaves the socket.
+// The same effective route as Network.framework's NECP path, including CLAT
+// and VPNs. The UDP connect sends no packet.
+uint32_t ipv4_source(uint32_t destination) {
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return info;
+  if (fd < 0) return 0;
   sockaddr_in dest{}, src{};
   dest.sin_family = AF_INET;
   dest.sin_port = htons(80);
-  dest.sin_addr.s_addr = htonl(0xc0000201);
+  dest.sin_addr.s_addr = destination;
   socklen_t len = sizeof src;
-  if (!connect(fd, reinterpret_cast<sockaddr*>(&dest), sizeof dest) &&
-      !getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len)) info.addr = src.sin_addr.s_addr;
+  bool ok = !connect(fd, reinterpret_cast<sockaddr*>(&dest), sizeof dest) &&
+            !getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len);
   close(fd);
+  return ok ? src.sin_addr.s_addr : 0;
+}
+
+NetIfInfo net_if_info() {
+  NetIfInfo info;
+  const uint32_t dest = htonl(0xc0000201);
+  info.addr = ipv4_source(dest);
   if (!info.addr) return info;
 
   // The Android app receives LinkProperties for its default network. Match the
@@ -120,7 +127,7 @@ NetIfInfo net_if_info() {
     freeifaddrs(list);
   }
   if (!found) return {};
-  info.gateway = gateway_to(dest.sin_addr.s_addr, info.addr, info.has_default);
+  info.gateway = gateway_to(dest, info.addr, info.has_default);
   return info;
 }
 
@@ -309,6 +316,8 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 }
 
 }  // namespace
+
+bool net_ipv4_route() { return ipv4_source(htonl(0xc0000201)) != 0; }
 
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (n == 6 && name[1] == 17 && name[2] == 0) {  // PF_ROUTE

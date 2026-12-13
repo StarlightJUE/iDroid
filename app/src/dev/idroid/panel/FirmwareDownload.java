@@ -161,14 +161,21 @@ final class FirmwareDownload {
     }
 
     static void delete(Context c) {
-        for (String m : Device.current(c).members) {
-            file(c, m).delete();
-            part(c, m).delete();
-            chunks(c, m).delete();
-            new File(chunks(c, m).getPath() + ".new").delete();
-        }
+        for (String m : Device.current(c).members) deleteMember(c, m);
         status.phase = Phase.IDLE;
         status.done = 0;
+    }
+
+    static boolean deleteMember(Context c, String member) {
+        File list = chunks(c, member);
+        boolean deleted = true;
+        for (File f : new File[] {part(c, member), list, new File(list.getPath() + ".new"), file(c, member)}) {
+            if (!f.delete() && f.exists()) {
+                Log.w(TAG, "cannot delete " + f);
+                deleted = false;
+            }
+        }
+        return deleted;
     }
 
     private static long sizeOf(Context c, String member) {

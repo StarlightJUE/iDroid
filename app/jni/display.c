@@ -5,7 +5,7 @@
 
 // The app's end of the display link (kernel/display_link.h): the panel's pictures arrive as
 // AHardwareBuffers the GPU drew into, and each becomes the buffer of a layer over the panel's
-// view (a child of its surface), which SurfaceFlinger composes or scans out as it is. Nothing
+// view, which SurfaceFlinger composes or scans out as it is. Nothing
 // is copied: not into this process, not into a bitmap.
 //
 // Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
@@ -60,7 +60,6 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 // takes g_client_lock, since the compositor can also call it during a transaction.
 static pthread_mutex_t g_client_lock = PTHREAD_MUTEX_INITIALIZER;
 // Guarded by g_lock.
-static ANativeWindow* g_window;
 static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
 static int g_shown = 1;                       // the panel is on
@@ -610,8 +609,27 @@ static void* listen_main(void* arg) {
   return NULL;
 }
 
+static ASurfaceControl* create_panel(JNIEnv* env, jobject surface, jobject parent) {
+  if (parent) {
+    // Android 14 added the bridge from SurfaceView.getSurfaceControl().
+    ASurfaceControl* (*from_java)(JNIEnv*, jobject) = dlsym(RTLD_DEFAULT, "ASurfaceControl_fromJava");
+    if (from_java) {
+      ASurfaceControl* view = from_java(env, parent);
+      ASurfaceControl* panel = ASurfaceControl_create(view, "iDroid panel");
+      ASurfaceControl_release(view);
+      if (panel) return panel;
+    }
+  }
+  ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+  if (!window) return NULL;
+  ASurfaceControl* panel = ASurfaceControl_createFromWindow(window, "iDroid panel");
+  ANativeWindow_release(window);
+  return panel;
+}
+
 // The surface the layer lies on (null: none), from the panel's view.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface) {
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
+                                                                   jobject parent) {
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
   if (g_on_frame_size == NULL) {
@@ -635,10 +653,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     ASurfaceTransaction_delete(t);
     layer_drop(g_layer);
   }
-  if (g_window) ANativeWindow_release(g_window);
   g_layer = NULL;
-  g_window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
-  ASurfaceControl* control = g_window ? ASurfaceControl_createFromWindow(g_window, "iDroid panel") : NULL;
+  ASurfaceControl* control = surface ? create_panel(env, surface, parent) : NULL;
   if (control) {
     g_layer = calloc(1, sizeof *g_layer);
     g_layer->control = control;

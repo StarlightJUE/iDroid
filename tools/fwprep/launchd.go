@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v10\n"
+const launchdPruneVersion = "p1-2-v14\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -28,8 +28,13 @@ const launchdPruneVersion = "p1-2-v10\n"
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
-	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
+	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
+	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
+	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
+	// answer that never comes; locationd makes one on a queue its listener waits on, and
+	// every client asking locationd (Settings' Date & Time, Shortcuts) hangs with it.
 	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -138,12 +143,8 @@ var launchdDisabledLabels = []string{
 	// Siri / Speech / AI / MicroLocation / AppIntents.
 	"com.apple.sirittsd",
 	"com.apple.corespeechd",
-	"com.apple.generativeexperiencesd",
-	"com.apple.siriactionsd",
 	"com.apple.ospredictiond",
-	"com.apple.intelligentroutingd",
 	"com.apple.milod",
-	"com.apple.linkd",
 
 	// Cellular / Telephony / FaceTime / iMessage / Voicemail.
 	"com.apple.CommCenter",
@@ -229,7 +230,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.symptomsd",
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
-	"com.apple.photoanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
 	"com.apple.searchd",
@@ -281,6 +281,23 @@ var launchdDisabledLabels = []string{
 //	com.apple.liveactivitiesd: Live Activities (ActivityKit). The Clock's timers and alarms
 //	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
 //	shows nothing, and an app's activity never shows on the Lock Screen.
+//	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
+//	Without this on-demand service the widget stays on its gray placeholder.
+//	com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
+//	its control's action (LaunchAppIntent, LaunchCalculatorOpenIntent, StartTimerControlIntent,
+//	BarcodeScannerIntent) a CHSIntentReference, and VoiceShortcutClient asks siriactionsd
+//	(com.apple.siri.VoiceShortcuts.xpc) and linkd (com.apple.linkd.autoShortcut) for it.
+//	With both disabled the connection is invalidated, the reference is nil and the extension
+//	stops: "WidgetKit/ControlAction.swift:58: Fatal error: Can't create CHSIntentReference
+//	from LaunchAppIntent: nilError", three rounds of every Control widget at each boot
+//	(issues #703, #959). Both start only when asked for.
+//	com.apple.intelligentroutingd: mediaremoted's route recommendations. While Control Center,
+//	the Lock Screen or a media app shows, mediaremoted holds a session to it, and makes a new
+//	one at once when that is invalidated: with the service gone that never ends (mediaremoted,
+//	launchd and logd together kept about one processor busy for as long as they showed).
+//	com.apple.generativeexperiencesd: Settings asks it for its providers and connects again
+//	without a pause where the service is missing: now and then Settings and launchd kept 1.7
+//	processors busy, also with Settings in the background.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -293,6 +310,11 @@ var launchdReenabledLabels = []string{
 	"com.apple.sharingd",
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
+	"com.apple.photoanalysisd",
+	"com.apple.siriactionsd",
+	"com.apple.linkd",
+	"com.apple.intelligentroutingd",
+	"com.apple.generativeexperiencesd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -450,18 +472,24 @@ var watchDisabledLabels = []string{
 	"com.apple.locationd",
 }
 
-// isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
-func isWatch(root string) bool {
+// productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
+func productName(root string) string {
 	b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"))
 	if err != nil {
-		return false
+		return ""
 	}
 	var sv struct{ ProductName string }
 	if _, err := plist.Unmarshal(b, &sv); err != nil {
-		return false
+		return ""
 	}
-	return sv.ProductName == "Watch OS"
+	return sv.ProductName
 }
+
+// isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
+func isWatch(root string) bool { return productName(root) == "Watch OS" }
+
+// isMac says whether the root's firmware is macOS (SystemVersion.plist's ProductName).
+func isMac(root string) bool { return productName(root) == "macOS" }
 
 // disabledLabels are the labels disabled on the root's kind of device.
 func disabledLabels(watch bool) []string {
@@ -603,6 +631,18 @@ func jobCmd(args []string) error {
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
+	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, and the
+	// LoginWindow password hint for older roots.
+	if isMac(*root) {
+		if err := refreshMacLaunchd(*root); err != nil {
+			return err
+		}
+		if err := refreshMacCachePatches(*root); err != nil {
+			return err
+		}
+		return refreshMacLoginHint(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
